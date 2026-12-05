@@ -5,8 +5,19 @@
 import { parseThreadGoal } from "./codex-goal";
 import { parseSessionCollaboration } from "./collaboration";
 import type { SessionCollaboration } from "../types/collaboration";
+import type { ProjectAppSessionOrigin, WorkspaceBinding } from "../types/workspace";
+
+export interface SessionMetadataPatch {
+  title?: string; model?: string; effort?: string; permissionMode?: string; planMode?: boolean;
+  archived?: boolean; pinned?: boolean; folderId?: string | null; branch?: string | null;
+  codexGoal?: import("../types/codex-protocol/v2/ThreadGoal").ThreadGoal | null;
+  collaboration?: SessionCollaboration | null;
+}
 
 export interface SessionMeta {
+  persistenceRevision?: number;
+  workspaceBinding?: WorkspaceBinding;
+  origin?: ProjectAppSessionOrigin;
   conversationId?: string;
   id: string;
   projectId: string;
@@ -35,7 +46,7 @@ export interface SessionMeta {
   agentSessionId?: string;
   codexGoal?: import("../types/codex-protocol/v2/ThreadGoal").ThreadGoal | null;
   /** Collaboration group attached to this conversation, if any. */
-  collaboration?: SessionCollaboration;
+  collaboration?: SessionCollaboration | null;
 }
 
 /**
@@ -57,6 +68,9 @@ export function getLastUserMessageTimestamp(
  */
 export function extractSessionMeta(data: Record<string, unknown>, lastMessageAt: number): SessionMeta {
   return {
+    persistenceRevision: typeof data.persistenceRevision === "number" ? data.persistenceRevision : 0,
+    workspaceBinding: parseWorkspaceBinding(data.workspaceBinding),
+    origin: parseSessionOrigin(data.origin),
     id: data.id as string,
     conversationId: data.conversationId as string | undefined,
     projectId: data.projectId as string,
@@ -81,4 +95,29 @@ export function extractSessionMeta(data: Record<string, unknown>, lastMessageAt:
       : parseThreadGoal(data.codexGoal),
     collaboration: parseSessionCollaboration(data.collaboration),
   };
+}
+
+/** Corrupt bindings must fail visibly instead of restoring in a different directory. */
+function parseWorkspaceBinding(value: unknown): WorkspaceBinding | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null
+    || !("projectId" in value) || typeof value.projectId !== "string"
+    || !("rootKind" in value) || (value.rootKind !== "project" && value.rootKind !== "worktree")
+    || !("rootPath" in value) || typeof value.rootPath !== "string"
+    || !("repoCommonDir" in value) || (value.repoCommonDir !== null && typeof value.repoCommonDir !== "string")
+    || !("relativeCwd" in value) || typeof value.relativeCwd !== "string") {
+    throw new Error("The conversation workspace binding is invalid. Rebind its application directory before continuing.");
+  }
+  return { projectId: value.projectId, rootKind: value.rootKind, rootPath: value.rootPath,
+    repoCommonDir: value.repoCommonDir, relativeCwd: value.relativeCwd };
+}
+
+function parseSessionOrigin(value: unknown): ProjectAppSessionOrigin | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || !("kind" in value) || value.kind !== "project-app"
+    || !("appId" in value) || typeof value.appId !== "string"
+    || !("runId" in value) || (value.runId !== null && typeof value.runId !== "string")) {
+    throw new Error("The conversation application origin is invalid.");
+  }
+  return { kind: "project-app", appId: value.appId, runId: value.runId };
 }

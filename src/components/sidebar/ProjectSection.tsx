@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { lazy, Suspense, useState, useMemo, useEffect, useRef } from "react";
 import { useInlineRename } from "@/hooks/useInlineRename";
 import { useContextMenuPosition } from "@/hooks/useContextMenuPosition";
 import {
@@ -16,7 +16,8 @@ import {
   X,
   GitBranch,
 } from "lucide-react";
-import { resolveLucideIcon } from "@/lib/icon-utils";
+import { useLucideIcon } from "@/lib/icon-utils";
+import { DynamicLucideIcon } from "@/components/DynamicLucideIcon";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -34,7 +35,7 @@ import {
   PopoverAnchor,
   PopoverContent,
 } from "@/components/ui/popover";
-import { IconPicker } from "@/components/IconPicker";
+const IconPicker = lazy(() => import("@/components/IconPicker").then((m) => ({ default: m.IconPicker })));
 import type { ChatFolder, ChatSession, InstalledAgent, Project, Space } from "@/types";
 import { SessionItem } from "./SessionItem";
 import { CCSessionList } from "./CCSessionList";
@@ -59,6 +60,7 @@ export function ProjectSection({
   activeSessionId,
   organizeByChatBranch,
   onNewChat,
+  onAddApp,
   onDeleteProject,
   onRenameProject,
   onUpdateIcon,
@@ -81,6 +83,7 @@ export function ProjectSection({
   activeSessionId: string | null;
   organizeByChatBranch: boolean;
   onNewChat: () => void;
+  onAddApp: () => void;
   onDeleteProject: () => void;
   onRenameProject: (name: string) => void;
   onUpdateIcon: (icon: string | null, iconType: "emoji" | "lucide" | null) => void;
@@ -122,6 +125,7 @@ export function ProjectSection({
   const [expanded, setExpanded] = useState(true);
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const openingIconPickerRef = useRef(false);
+  const ProjectLucideIcon = useLucideIcon(project.icon && project.iconType === "lucide" ? project.icon : null);
   // Pagination: show N items initially, load 20 more on each click
   const [visibleCount, setVisibleCount] = useState(defaultChatLimit);
 
@@ -276,14 +280,11 @@ export function ProjectSection({
             {project.icon && project.iconType === "emoji" ? (
               <span className="h-4 w-4 shrink-0 text-center text-sm leading-4">{project.icon}</span>
             ) : project.icon && project.iconType === "lucide" ? (
-              (() => {
-                const Icon = resolveLucideIcon(project.icon);
-                return Icon ? (
-                  <Icon className="h-4 w-4 shrink-0 text-sidebar-foreground/60" />
-                ) : (
-                  <FolderOpen className="h-4 w-4 shrink-0 text-sidebar-foreground/60" />
-                );
-              })()
+              ProjectLucideIcon ? (
+                <ProjectLucideIcon className="h-4 w-4 shrink-0 text-sidebar-foreground/60" />
+              ) : (
+                <FolderOpen className="h-4 w-4 shrink-0 text-sidebar-foreground/60" />
+              )
             ) : (
               <FolderOpen className="h-4 w-4 shrink-0 text-sidebar-foreground/60" />
             )}
@@ -314,14 +315,18 @@ export function ProjectSection({
 
               {/* Icon picker popover — anchored to the ... button, triggered from dropdown "Set icon" */}
               <PopoverContent align="start" side="right" className="w-72 p-3">
-                <IconPicker
-                  value={project.icon ?? ""}
-                  iconType={project.iconType ?? "emoji"}
-                  onChange={(icon, type) => {
-                    onUpdateIcon(icon, type);
-                    setIconPickerOpen(false);
-                  }}
-                />
+                {iconPickerOpen && (
+                  <Suspense fallback={null}>
+                    <IconPicker
+                      value={project.icon ?? ""}
+                      iconType={project.iconType ?? "emoji"}
+                      onChange={(icon, type) => {
+                        onUpdateIcon(icon, type);
+                        setIconPickerOpen(false);
+                      }}
+                    />
+                  </Suspense>
+                )}
               </PopoverContent>
             </Popover>
           </div>
@@ -341,6 +346,10 @@ export function ProjectSection({
                 openingIconPickerRef.current = false;
               }}
             >
+              <DropdownMenuItem onClick={onAddApp}>
+                <FolderPlus className="size-4" />
+                {t("Add to Apps")}
+              </DropdownMenuItem>
               <DropdownMenuItem onClick={onCreateFolder}>
                 <FolderPlus className="me-2 h-3.5 w-3.5" />
                 {t("newFolder")}
@@ -391,19 +400,16 @@ export function ProjectSection({
                     {t("moveToSpace")}
                   </DropdownMenuSubTrigger>
                   <DropdownMenuSubContent className="w-44">
-                    {otherSpaces.map((s) => {
-                      const SpIcon = s.iconType === "lucide" ? resolveLucideIcon(s.icon) : null;
-                      return (
-                        <DropdownMenuItem key={s.id} onClick={() => onMoveToSpace(s.id)}>
-                          {s.iconType === "emoji" ? (
-                            <span className="me-2 text-sm">{s.icon}</span>
-                          ) : SpIcon ? (
-                            <SpIcon className="me-2 h-3.5 w-3.5" />
-                          ) : null}
-                          {s.name}
-                        </DropdownMenuItem>
-                      );
-                    })}
+                    {otherSpaces.map((s) => (
+                      <DropdownMenuItem key={s.id} onClick={() => onMoveToSpace(s.id)}>
+                        {s.iconType === "emoji" ? (
+                          <span className="me-2 text-sm">{s.icon}</span>
+                        ) : (
+                          <DynamicLucideIcon name={s.icon} className="me-2 h-3.5 w-3.5" />
+                        )}
+                        {s.name}
+                      </DropdownMenuItem>
+                    ))}
                   </DropdownMenuSubContent>
                 </DropdownMenuSub>
               )}

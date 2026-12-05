@@ -1,5 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { getDataDir } from "../lib/data-dir";
 import fs from "node:fs/promises";
 import { reportError } from "../lib/error-utils";
 import { getSessionRepository, deleteConversation } from "../lib/session-service";
@@ -23,11 +25,11 @@ function persistenceError(label: string, error: unknown): { error: string; code?
 
 export function register(): void {
   ipcMain.handle("sessions:save", async (_event, data: SessionData, previousId?: string) => {
-    try { await getSessionRepository().save(data, previousId); return { ok: true }; }
+    try { const revision = await getSessionRepository().save(data, previousId); return { ok: true, revision }; }
     catch (error) { return persistenceError("SESSIONS:SAVE_ERR", error); }
   });
   ipcMain.handle("sessions:append", async (_event, data: SessionData, previousId?: string) => {
-    try { await getSessionRepository().append(data, previousId); return { ok: true }; }
+    try { const revision = await getSessionRepository().append(data, previousId); return { ok: true, revision }; }
     catch (error) { return persistenceError("SESSIONS:APPEND_ERR", error); }
   });
   ipcMain.handle("sessions:load", async (_event, projectId: string, id: string) => {
@@ -39,7 +41,7 @@ export function register(): void {
     catch (error) { reportError("SESSIONS:LIST_ERR", error); return []; }
   });
   ipcMain.handle("sessions:update-meta", async (_event, { projectId, sessionId, patch }: { projectId: string; sessionId: string; patch: SessionMetaPatch }) => {
-    try { await getSessionRepository().updateMeta(projectId, sessionId, patch); return { ok: true }; }
+    try { const revision = await getSessionRepository().updateMeta(projectId, sessionId, patch); return { ok: true, revision }; }
     catch (error) { return persistenceError("SESSIONS:UPDATE_META_ERR", error); }
   });
   ipcMain.handle("sessions:delete", async (_event, projectId: string, id: string) => {
@@ -76,6 +78,21 @@ export function register(): void {
       }
       return result;
     } catch (error) { reportError("SESSIONS:SEARCH_ERR", error); return result; }
+  });
+
+  // Preserve each handoff as an immutable file: subsequent transfers must not
+  // overwrite context that an existing session may still need to read.
+  ipcMain.handle("sessions:save-transfer-context", async (_event, markdown: unknown) => {
+    try {
+      if (typeof markdown !== "string" || !markdown.trim()) {
+        throw new ProductivityError("INVALID_ARGUMENT");
+      }
+      const directory = path.join(getDataDir(), "session-transfers");
+      await fs.mkdir(directory, { recursive: true });
+      const filePath = path.join(directory, `${randomUUID()}.md`);
+      await fs.writeFile(filePath, markdown, { encoding: "utf8", flag: "wx" });
+      return { filePath };
+    } catch (error) { return persistenceError("SESSIONS:TRANSFER_EXPORT_ERR", error); }
   });
 
   ipcMain.handle("sessions:export-markdown", async (event, { projectId, sessionId }: { projectId: string; sessionId: string }) => {

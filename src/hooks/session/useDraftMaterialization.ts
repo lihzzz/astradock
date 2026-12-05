@@ -1,4 +1,5 @@
-import { useCallback } from "react";
+import { materializedState } from "@/lib/session/materialized-state";
+import { useCallback, useRef } from "react";
 import { toast } from "sonner";
 import type { UIMessage, ChatSession, McpServerConfig, Project, ImageAttachment, EngineId } from "../../types";
 import { toMcpStatusState } from "../../lib/mcp-utils";
@@ -17,6 +18,7 @@ import {
   pickCodexModel,
 } from "./types";
 import type { SharedSessionRefs, SharedSessionSetters, EngineHooks, StartOptions } from "./types";
+import { resolveSessionCwd } from "./workspace-binding";
 
 interface UseDraftMaterializationParams {
   refs: SharedSessionRefs;
@@ -37,6 +39,8 @@ export function useDraftMaterialization({
   generateSessionTitle,
   applyCodexModelDefaultEffort,
 }: UseDraftMaterializationParams) {
+  const eagerClaudeAttempt = useRef(0);
+  const eagerAcpAttempt = useRef(0);
   const { claude, acp, codex } = engines;
   const {
     setSessions,
@@ -66,7 +70,6 @@ export function useDraftMaterialization({
     backgroundStoreRef,
     preStartedSessionIdRef,
     draftAcpSessionIdRef,
-    draftMcpStatusesRef,
     materializingRef,
     pendingAcpDraftPromptRef,
     acpAgentIdRef,
@@ -76,13 +79,17 @@ export function useDraftMaterialization({
 
   // Eagerly start a Claude SDK session for immediate MCP status display
   const eagerStartSession = useCallback(async (projectId: string, options?: StartOptions) => {
+    const attempt = ++eagerClaudeAttempt.current;
+    const conversationId = options?.conversationId;
     const project = refs.projectsRef.current.find((p) => p.id === projectId);
     if (!project) return;
     const mcpServers = await window.claude.mcp.list(projectId);
     let result;
     try {
+      const cwd = await resolveSessionCwd(project, options?.workspaceBinding, getProjectCwd);
+      if (attempt !== eagerClaudeAttempt.current) return;
       result = await window.claude.start({
-        cwd: getProjectCwd(project),
+        cwd,
         model: options?.model,
         permissionMode: getEffectiveClaudePermissionMode(options ?? {}),
         thinkingEnabled: options?.thinkingEnabled,
@@ -100,7 +107,9 @@ export function useDraftMaterialization({
       return;
     }
     // Only commit if still in draft for the same project
-    if (activeSessionIdRef.current === DRAFT_ID && draftProjectIdRef.current === projectId) {
+    if (attempt === eagerClaudeAttempt.current && activeSessionIdRef.current === DRAFT_ID
+      && draftProjectIdRef.current === projectId && startOptionsRef.current.conversationId === conversationId
+      && (startOptionsRef.current.engine ?? "claude") === "claude") {
       liveSessionIdsRef.current.add(result.sessionId);
       preStartedSessionIdRef.current = result.sessionId;
       setPreStartedSessionId(result.sessionId);
@@ -126,13 +135,15 @@ export function useDraftMaterialization({
       suppressNextSessionCompletion(result.sessionId);
       window.claude.stop(result.sessionId, "draft_abandoned");
     }
-  }, []);
+  }, [getProjectCwd]);
 
   const eagerStartAcpSession = useCallback(async (
     projectId: string,
     options?: StartOptions,
     overrideServers?: McpServerConfig[],
   ) => {
+    const attempt = ++eagerAcpAttempt.current;
+    const conversationId = options?.conversationId;
     const project = refs.projectsRef.current.find((p) => p.id === projectId);
     const agentId = options?.agentId?.trim();
     if (!project || !agentId) return;
@@ -141,9 +152,11 @@ export function useDraftMaterialization({
     let result;
     setAcpConfigOptionsLoading(true);
     try {
+      const cwd = await resolveSessionCwd(project, options?.workspaceBinding, getProjectCwd);
+      if (attempt !== eagerAcpAttempt.current) return;
       result = await window.claude.acp.start({
         agentId,
-        cwd: getProjectCwd(project),
+        cwd,
         mcpServers,
         memoryContext: { projectId },
       });
@@ -172,7 +185,9 @@ export function useDraftMaterialization({
 
     const sessionId = result.sessionId;
     const isStillDraft =
-      activeSessionIdRef.current === DRAFT_ID
+      attempt === eagerAcpAttempt.current
+      && startOptionsRef.current.conversationId === conversationId
+      && activeSessionIdRef.current === DRAFT_ID
       && draftProjectIdRef.current === projectId
       && (startOptionsRef.current.engine ?? "claude") === "acp"
       && startOptionsRef.current.agentId === agentId;
@@ -236,7 +251,8 @@ export function useDraftMaterialization({
     try {
       const status = await window.claude.codex.binaryStatus();
       if (!status.installed) {
-        setCodexModelsLoadingMessage("Codex CLI not found. Downloading it now...");
+        setCodexModelsLoadingMessage("Codex CLI not found. Install Codex or scan/select its path in Settings → Engines.");
+        return;
       }
 
       const result = await window.claude.codex.listModels();
@@ -308,6 +324,7 @@ export function useDraftMaterialization({
 
   // Clean up a pre-started eager session
   const abandonEagerSession = useCallback((reason = "cleanup") => {
+    eagerClaudeAttempt.current += 1;
     const id = preStartedSessionIdRef.current;
     if (!id) return;
     suppressNextSessionCompletion(id);
@@ -320,6 +337,7 @@ export function useDraftMaterialization({
   }, []);
 
   const abandonDraftAcpSession = useCallback((reason = "cleanup") => {
+    eagerAcpAttempt.current += 1;
     void reason;
     const id = draftAcpSessionIdRef.current;
     if (!id) return;
@@ -350,13 +368,21 @@ export function useDraftMaterialization({
         materializingRef.current = false;
         return "";
       }
-      const options = startOptionsRef.current;
+      const options = { ...startOptionsRef.current };
       const draftEngine = options.engine ?? "claude";
       let sessionId: string;
       let sessionModel = options.model;
       let codexThreadId: string | undefined;
-      let reusedPreStarted = false;
       let preStartedBackgroundState: BackgroundSessionState | undefined;
+
+      let cwd: string;
+      try {
+        cwd = await resolveSessionCwd(project, options.workspaceBinding, getProjectCwd);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+        materializingRef.current = false;
+        return "";
+      }
 
       // Load per-project MCP servers to pass to the session
       const mcpServers = await window.claude.mcp.list(project.id);
@@ -366,6 +392,9 @@ export function useDraftMaterialization({
         // Uses DRAFT_ID as a placeholder; replaced with real session ID on success, removed on error.
         setSessions(prev => [{
           id: DRAFT_ID,
+          conversationId: options.conversationId,
+          workspaceBinding: options.workspaceBinding,
+          origin: options.origin,
           projectId: project.id,
           title: "New Chat",
           createdAt: Date.now(),
@@ -383,11 +412,10 @@ export function useDraftMaterialization({
           sessionId = eagerSessionId;
           draftAcpSessionIdRef.current = null;
           setDraftAcpSessionId(null);
-          reusedPreStarted = true;
         } else {
           const result = await window.claude.acp.start({
             agentId: options.agentId,
-            cwd: getProjectCwd(project),
+            cwd,
             mcpServers,
             memoryContext: { projectId: project.id },
           });
@@ -420,7 +448,9 @@ export function useDraftMaterialization({
 
             window.claude.sessions.save({
               id: failedId,
-              conversationId: refs.startOptionsRef.current.conversationId ?? failedId,
+              conversationId: options.conversationId ?? failedId,
+              workspaceBinding: options.workspaceBinding,
+              origin: options.origin,
               projectId: project.id,
               title: "New Chat",
               createdAt: Date.now(),
@@ -463,14 +493,15 @@ export function useDraftMaterialization({
           }
         }
         // Transition draftMcpStatuses (from probe) → acpMcpStatuses for the live session
-        setAcpMcpStatuses(draftMcpStatusesRef.current.length > 0
-          ? draftMcpStatusesRef.current
-          : mcpServers.map(s => ({ name: s.name, status: "connected" as const }))
-        );
+        // A client-side probe cannot attest the agent's own MCP connection.
+        setAcpMcpStatuses(mcpServers.map(s => ({ name: s.name, status: "unknown" as const })));
       } else if (draftEngine === "codex") {
         // Codex app-server path
         setSessions(prev => [{
           id: DRAFT_ID,
+          conversationId: options.conversationId,
+          workspaceBinding: options.workspaceBinding,
+          origin: options.origin,
           projectId: project.id,
           title: "New Chat",
           createdAt: Date.now(),
@@ -492,7 +523,7 @@ export function useDraftMaterialization({
         const approvalPolicy = getCodexApprovalPolicy(options);
         const sandbox = getCodexSandboxMode(options);
         const result = await window.claude.codex.start({
-          cwd: getProjectCwd(project),
+          cwd,
           ...(draftModel ? { model: draftModel } : {}),
           ...(approvalPolicy ? { approvalPolicy } : {}),
           ...(sandbox ? { sandbox } : {}),
@@ -519,7 +550,9 @@ export function useDraftMaterialization({
           setDraftProjectId(null);
           window.claude.sessions.save({
             id: failedId,
-            conversationId: refs.startOptionsRef.current.conversationId ?? failedId,
+            conversationId: options.conversationId ?? failedId,
+            workspaceBinding: options.workspaceBinding,
+            origin: options.origin,
             projectId: project.id,
             title: "New Chat",
             createdAt: Date.now(),
@@ -576,7 +609,6 @@ export function useDraftMaterialization({
           sessionId = preStarted;
           preStartedSessionIdRef.current = null;
           setPreStartedSessionId(null);
-          reusedPreStarted = true;
 
           // Consume background store state accumulated during draft. If the
           // user switches away while materialization is still running, this
@@ -587,7 +619,7 @@ export function useDraftMaterialization({
           let result;
           try {
             result = await window.claude.start({
-              cwd: getProjectCwd(project),
+              cwd,
               model: options.model,
               permissionMode: getEffectiveClaudePermissionMode(options),
               thinkingEnabled: options.thinkingEnabled,
@@ -613,10 +645,12 @@ export function useDraftMaterialization({
       liveSessionIdsRef.current.add(sessionId);
 
       const now = Date.now();
-      const currentBranch = refs.currentBranchRef.current;
+      const currentBranch = options.workspaceBinding ? undefined : refs.currentBranchRef.current;
       const newSession: ChatSession = {
         id: sessionId,
-        conversationId: refs.startOptionsRef.current.conversationId ?? sessionId,
+        conversationId: options.conversationId ?? sessionId,
+        workspaceBinding: options.workspaceBinding,
+        origin: options.origin,
         projectId: project.id,
         title: "New Chat",
         createdAt: now,
@@ -648,12 +682,16 @@ export function useDraftMaterialization({
       // stay in the background instead of taking focus back from the session
       // the user selected.
       const draftUserMessage = createUserMessage(text, images, displayText);
+      // Keep the initial persisted user ID in the event accumulator and the pane.
+      // Otherwise the first ordinary checkpoint appears to delete that message.
+      const seeded = materializedState(backgroundStoreRef.current.get(sessionId) ?? preStartedBackgroundState ?? undefined, draftUserMessage);
+      backgroundStoreRef.current.initFromState(sessionId, seeded);
 
       // Persist as soon as the engine session exists. The normal debounced
       // save happens later, after the first event, which is too late if the
       // user switches chats during startup.
       await window.claude.sessions.save(
-        buildPersistedSession(newSession, [draftUserMessage], 0, null),
+        buildPersistedSession(newSession, seeded.messages, seeded.totalCost, seeded.contextUsage),
       );
 
       // Re-check after persistence: switching chats can happen while the IPC
@@ -661,7 +699,8 @@ export function useDraftMaterialization({
       // background instead of taking focus back.
       const ownsDraft =
         activeSessionIdRef.current === DRAFT_ID
-        && draftProjectIdRef.current === project.id;
+        && draftProjectIdRef.current === project.id
+        && startOptionsRef.current.conversationId === options.conversationId;
 
       // Replace the DRAFT_ID placeholder (if any) with the real session entry.
       setSessions((prev) => {
@@ -672,54 +711,14 @@ export function useDraftMaterialization({
       });
 
       if (ownsDraft) {
-        if (preStartedBackgroundState) {
-          setInitialMessages(preStartedBackgroundState.messages);
-          setInitialMeta({
-            isProcessing: preStartedBackgroundState.isProcessing,
-            isConnected: preStartedBackgroundState.isConnected,
-            sessionInfo: preStartedBackgroundState.sessionInfo,
-            totalCost: preStartedBackgroundState.totalCost,
-            contextUsage: preStartedBackgroundState.contextUsage,
-            isCompacting: preStartedBackgroundState.isCompacting,
-            reconnectMessage: preStartedBackgroundState.reconnectMessage,
-          });
-        } else if (!reusedPreStarted) {
-          if (draftEngine === "acp") {
-            // Preserve the user message + processing state through useACP's
-            // reset effect when the session ID changes.
-            setInitialMessages([draftUserMessage]);
-            setInitialMeta({
-              isProcessing: true,
-              isConnected: true,
-              sessionInfo: null,
-              totalCost: 0,
-              contextUsage: null,
-            });
-          } else {
-            setInitialMessages([]);
-            setInitialMeta(null);
-          }
-        }
-        setInitialPermission(null);
-        setInitialRawAcpPermission(null);
+        // Persistence yielded; keep events received in the meantime, not the
+        // older pre-start/bootstrap snapshot. The base hook re-reads at commit.
+        const current = backgroundStoreRef.current.get(sessionId) ?? seeded;
+        setInitialMessages(current.messages);
+        setInitialMeta(current);
+        setInitialPermission(current.pendingPermission);
+        setInitialRawAcpPermission(current.rawAcpPermission);
         setActiveSessionId(sessionId);
-      } else {
-        const backgroundState = preStartedBackgroundState ?? backgroundStoreRef.current.consume(sessionId);
-        backgroundStoreRef.current.initFromState(sessionId, {
-          messages: backgroundState?.messages ?? [],
-          isProcessing: true,
-          isConnected: backgroundState?.isConnected ?? true,
-          isCompacting: backgroundState?.isCompacting ?? false,
-          sessionInfo: backgroundState?.sessionInfo ?? null,
-          totalCost: backgroundState?.totalCost ?? 0,
-          contextUsage: backgroundState?.contextUsage ?? null,
-          pendingPermission: backgroundState?.pendingPermission ?? null,
-          rawAcpPermission: backgroundState?.rawAcpPermission ?? null,
-          slashCommands: backgroundState?.slashCommands ?? [],
-          codexGoal: backgroundState?.codexGoal ?? null,
-          codexGoalSupported: backgroundState?.codexGoalSupported ?? null,
-          reconnectMessage: backgroundState?.reconnectMessage ?? null,
-        });
       }
 
       if (ownsDraft && draftEngine === "acp") {
@@ -739,13 +738,13 @@ export function useDraftMaterialization({
       // Prefer the user-visible text so file context and collaboration briefs do not become the title.
       const titleSource = displayText?.trim() ? displayText : text;
       if (titleSource.trim()) {
-        generateSessionTitle(sessionId, titleSource, getProjectCwd(project), draftEngine);
+        generateSessionTitle(sessionId, titleSource, cwd, draftEngine);
       }
 
       materializingRef.current = false;
       return sessionId;
     },
-    [acp, applyCodexModelDefaultEffort, findProject, generateSessionTitle, codex.setCodexModels, setDraftAcpSessionId],
+    [acp, applyCodexModelDefaultEffort, findProject, generateSessionTitle, getProjectCwd, codex.setCodexModels, setDraftAcpSessionId],
   );
 
   return {

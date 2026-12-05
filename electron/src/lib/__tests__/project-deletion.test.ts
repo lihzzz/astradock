@@ -69,7 +69,7 @@ describe("durable project deletion", () => {
   it("does not stop processes or retain a barrier when the initial intent cannot be persisted", async () => {
     const rename = fs.rename.bind(fs);
     const failure = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
-      if (String(to).includes("/.project-deletions/")) throw new Error("disk full");
+      if (String(to).includes(`${path.sep}.project-deletions${path.sep}`)) throw new Error("disk full");
       return rename(from, to);
     });
     const stop = vi.fn(async () => {});
@@ -92,7 +92,7 @@ describe("durable project deletion", () => {
     await expect(repository.removeProject("project", async () => {})).rejects.toMatchObject({ code: "DELETE_INCOMPLETE" });
     repository = new SessionRepository(root, vi.fn());
     expect(await repository.list("project")).toEqual([]);
-    await expect(repository.save(data("new", "other"))).resolves.toBeUndefined();
+    await expect(repository.save(data("new", "other"))).resolves.toEqual(expect.any(Number));
     expect(readProjectCatalog(root).map((p) => p.id)).toContain("project");
     failure.mockRestore();
     repository = new SessionRepository(root, vi.fn());
@@ -104,7 +104,7 @@ describe("durable project deletion", () => {
   it("keeps a catalog retry entry when committing deleted source data fails", async () => {
     const rename = fs.rename.bind(fs); let writes = 0;
     const failure = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
-      if (String(to).includes("/.project-deletions/") && ++writes === 3) throw new Error("commit failed");
+      if (String(to).includes(`${path.sep}.project-deletions${path.sep}`) && ++writes === 3) throw new Error("commit failed");
       return rename(from, to);
     });
     await expect(repository.removeProject("project", async () => {})).rejects.toMatchObject({ code: "DELETE_INCOMPLETE" });

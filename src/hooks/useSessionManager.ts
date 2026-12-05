@@ -2,9 +2,13 @@ import { useState, useCallback, useEffect, useRef } from "react";
 import type { ChatSession, UIMessage, PermissionRequest, McpServerStatus, McpServerConfig, ModelInfo, AcpPermissionBehavior, EngineId, Project, ACPAuthenticateResult, ACPConfigOption, ACPPermissionEvent } from "@/types";
 import { toMcpStatusState } from "../lib/mcp-utils";
 import { toChatSession } from "../lib/session/records";
-import { BackgroundSessionStore } from "../lib/background/session-store";
+import { sharedSessionStore } from "../lib/background/shared-session-store";
 import { createSystemMessage } from "../lib/message-factory";
-import { getRetryRequest, isRetryableUpstreamError } from "../lib/session/retry";
+import {
+  CONTINUE_INTERRUPTED_TURN_PROMPT,
+  getRetryRequest,
+  isRetryableUpstreamError,
+} from "../lib/session/retry";
 import { suppressNextSessionCompletion } from "../lib/notification-utils";
 import {
   DRAFT_ID,
@@ -17,6 +21,7 @@ import {
   type SharedSessionRefs,
   type SharedSessionSetters,
   type EngineHooks,
+  buildCodexCollabMode,
 } from "./session/types";
 import { useSessionPane } from "./session/useSessionPane";
 import { useMessageQueue } from "./session/useMessageQueue";
@@ -25,6 +30,8 @@ import { useBackgroundReaper } from "./session/useBackgroundReaper";
 import { useDraftMaterialization } from "./session/useDraftMaterialization";
 import { useSessionRevival } from "./session/useSessionRevival";
 import { useSessionLifecycle } from "./session/useSessionLifecycle";
+import { resolveSessionCwd } from "./session/workspace-binding";
+import { toast } from "sonner";
 import { useCollaborationController } from "./session/useCollaborationController";
 
 export function useSessionManager(
@@ -58,7 +65,7 @@ export function useSessionManager(
   // ── Refs needed by extra pane loaders (declared early) ──
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
-  const backgroundStoreRef = useRef(new BackgroundSessionStore());
+  const backgroundStoreRef = useRef(sharedSessionStore);
 
   useEffect(() => {
     if (visibleSplitSessionIds.length === 0) return;
@@ -324,6 +331,7 @@ export function useSessionManager(
     renameSession,
     deselectSession,
     importCCSession,
+    importAcpSession,
     setDraftAgent,
     setActiveModel,
     setSessionModel,
@@ -399,14 +407,69 @@ export function useSessionManager(
     // Disable this action before sending so a slow upstream cannot receive
     // duplicate requests from repeated clicks.
     engine.setMessages((prev) => prev.map((message) =>
-      message.id === errorMessageId ? { ...message, retryable: false } : message,
+      message.id === errorMessageId
+        ? { ...message, retryable: false, continuable: false }
+        : message,
     ));
     try {
-      await collaborationSendRef.current(request.content, request.images, request.displayContent);
+      if (!request.continueFromPartial) {
+        await collaborationSendRef.current(request.content, request.images, request.displayContent);
+        return;
+      }
+
+      // The failed turn already produced output/tool activity. Replaying the
+      // original user prompt can duplicate edits or other side effects, so
+      // continue the existing live session with a short resume instruction.
+      const activeId = activeSessionIdRef.current;
+      const continuation = CONTINUE_INTERRUPTED_TURN_PROMPT;
+      if (activeId !== DRAFT_ID && activeId && liveSessionIdsRef.current.has(activeId)) {
+        engine.setMessages((prev) => [
+          ...prev,
+          createSystemMessage("Continuing the interrupted task."),
+        ]);
+
+        let succeeded: boolean;
+        if (activeEngine === "codex") {
+          let collaborationMode: ReturnType<typeof buildCodexCollabMode>;
+          try {
+            collaborationMode = buildCodexCollabMode(
+              codexPlanModeEnabled,
+              sessionsRef.current.find((session) => session.id === activeId)?.model,
+            );
+          } catch (error) {
+            engine.setMessages((prev) => [
+              ...prev,
+              createSystemMessage(error instanceof Error ? error.message : String(error), true),
+            ]);
+            return;
+          }
+          const result = await codex.sendRaw(continuation, undefined, collaborationMode);
+          succeeded = result.ok;
+        } else {
+          const result = await engine.sendRaw(continuation);
+          succeeded = typeof result === "boolean" ? result : result.ok;
+        }
+        if (!succeeded && activeEngine !== "acp") {
+          engine.setMessages((prev) => [
+            ...prev,
+            createSystemMessage("Unable to continue the interrupted task.", true, true),
+          ]);
+        }
+        return;
+      }
+
+      // If the live process is gone, the normal send path revives the session
+      // first and then submits the continuation prompt to its transcript.
+      await collaborationSendRef.current(continuation);
     } finally {
       retryInFlightRef.current.delete(errorMessageId);
     }
-  }, [engine]);
+  }, [
+    activeEngine,
+    codex,
+    codexPlanModeEnabled,
+    engine,
+  ]);
 
   const seedDevExampleConversation = useCallback(async () => {
     if (!import.meta.env.DEV) return;
@@ -481,6 +544,21 @@ export function useSessionManager(
 
   const completeAcpAuth = useCallback(async (result: ACPAuthenticateResult) => {
     if (!acpSessionId) return;
+    const authOptions = { ...startOptionsRef.current };
+    const authActiveId = activeSessionIdRef.current;
+    const authProjectId = authActiveId === DRAFT_ID ? draftProjectIdRef.current
+      : sessionsRef.current.find((session) => session.id === authActiveId)?.projectId;
+    const authProject = authProjectId ? findProject(authProjectId) : null;
+    let authCwd: string | undefined;
+    try {
+      if (authProject) authCwd = await resolveSessionCwd(authProject, authOptions.workspaceBinding, getProjectCwd);
+      else if (authOptions.workspaceBinding) throw new Error("The application's project is no longer available.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+      acp.setIsProcessing(false);
+      return;
+    }
+    if (activeSessionIdRef.current !== authActiveId || startOptionsRef.current.conversationId !== authOptions.conversationId) return;
     const pendingPrompt = pendingAcpDraftPromptRef.current;
     acpAgentSessionIdRef.current = result.agentSessionId ?? acpAgentSessionIdRef.current;
     if (result.configOptions) {
@@ -501,10 +579,13 @@ export function useSessionManager(
       if (project) {
         liveSessionIdsRef.current.add(acpSessionId);
         const now = Date.now();
-        const currentBranch = currentBranchRef.current;
+        const currentBranch = authOptions.workspaceBinding ? undefined : currentBranchRef.current;
         setSessions((prev) => [
           {
             id: acpSessionId,
+            conversationId: authOptions.conversationId ?? acpSessionId,
+            workspaceBinding: authOptions.workspaceBinding,
+            origin: authOptions.origin,
             projectId: project.id,
             title: "New Chat",
             createdAt: now,
@@ -525,7 +606,7 @@ export function useSessionManager(
         setDraftAcpSessionId(null);
         setAcpMcpStatuses(draftMcpStatusesRef.current.length > 0 ? draftMcpStatusesRef.current : []);
         if (pendingPrompt) {
-          generateSessionTitle(acpSessionId, pendingPrompt.text, getProjectCwd(project), "acp");
+          generateSessionTitle(acpSessionId, pendingPrompt.text, authCwd ?? getProjectCwd(project), "acp");
         }
       }
     }
@@ -604,7 +685,8 @@ export function useSessionManager(
     }
 
     return {
-      session,
+      session: { ...session, workspaceBinding: persistedSession.workspaceBinding, origin: persistedSession.origin,
+        conversationId: persistedSession.conversationId ?? session.conversationId ?? session.id },
       initialMessages: persistedSession.messages ?? [],
       initialMeta: {
         isProcessing: false,
@@ -641,6 +723,8 @@ export function useSessionManager(
     setCurrentBranch,
     currentBranch,
     activeSession,
+    activeWorkspaceBinding: isDraft ? startOptions.workspaceBinding : activeSession?.workspaceBinding,
+    activeSessionOrigin: isDraft ? startOptions.origin : activeSession?.origin,
     activeEngine,
     isDraft,
     draftProjectId,
@@ -651,6 +735,7 @@ export function useSessionManager(
     archiveSession,
     renameSession,
     importCCSession,
+    importAcpSession,
     setActiveModel,
     setSessionModel,
     setActivePermissionMode,

@@ -5,6 +5,8 @@ import { useSettingsCompat } from "@/hooks/useSettingsCompat";
 import type { ImageAttachment, InstalledAgent, ClaudeEffort, EngineId } from "@/types";
 import type { SettingsSection } from "@/components/SettingsView";
 import { buildSessionOptions } from "./session-utils";
+import { toast } from "sonner";
+import { reportError } from "@/lib/analytics/analytics";
 
 type SessionManagerState = ReturnType<typeof useSessionManager>;
 type SettingsState = ReturnType<typeof useSettingsCompat>;
@@ -33,6 +35,10 @@ export function useAppSessionActions(input: UseAppSessionActionsInput) {
   }, [input.manager.supportedModels, input.settings.claudeEffort]);
 
   const handleAgentWorktreeChange = useCallback((nextPath: string | null) => {
+    if (input.manager.activeWorkspaceBinding) {
+      toast.error("This application conversation has a fixed working directory. Choose another target from the application panel.");
+      return;
+    }
     input.settings.setGitCwd(nextPath);
 
     if (input.manager.activeSessionId && !input.manager.isDraft && input.manager.activeSession) {
@@ -41,7 +47,6 @@ export function useAppSessionActions(input: UseAppSessionActionsInput) {
         engine,
         input.settings.getModelForEngine,
         input.settings.permissionMode,
-        input.settings.planMode,
         input.settings.thinking,
         getClaudeEffortForModel,
         input.selectedAgent,
@@ -69,12 +74,15 @@ export function useAppSessionActions(input: UseAppSessionActionsInput) {
         wantedEngine,
         input.settings.getModelForEngine,
         input.settings.permissionMode,
-        input.settings.planMode,
         input.settings.thinking,
         getClaudeEffortForModel,
         agent,
       );
-      void input.manager.createSession(input.manager.activeSession!.projectId, options);
+      void input.manager.createSession(input.manager.activeSession!.projectId, {
+        ...options,
+        workspaceBinding: input.manager.activeSession!.workspaceBinding,
+        origin: input.manager.activeSession!.origin,
+      }).catch((error: unknown) => toast.error(reportError("APP_SESSION_AGENT_CHANGE", error)));
       return;
     }
 
@@ -89,13 +97,11 @@ export function useAppSessionActions(input: UseAppSessionActionsInput) {
 
   const handleNewChat = useCallback(async (projectId: string) => {
     input.setShowSettings(false);
-    input.settings.setPlanMode(false);
     const wantedEngine = input.selectedAgent?.engine ?? "claude";
     const options = buildSessionOptions(
       wantedEngine,
       input.settings.getModelForEngine,
       input.settings.permissionMode,
-      false,
       input.settings.thinking,
       getClaudeEffortForModel,
       input.selectedAgent,
@@ -115,12 +121,15 @@ export function useAppSessionActions(input: UseAppSessionActionsInput) {
         wantedEngine,
         input.settings.getModelForEngine,
         input.settings.permissionMode,
-        input.settings.planMode,
         input.settings.thinking,
         getClaudeEffortForModel,
         input.selectedAgent,
       );
-      await input.manager.createSession(input.manager.activeSession!.projectId, options);
+      await input.manager.createSession(input.manager.activeSession!.projectId, {
+        ...options,
+        workspaceBinding: input.manager.activeSession!.workspaceBinding,
+        origin: input.manager.activeSession!.origin,
+      });
     }
     await input.manager.send(text, images, displayText);
   }, [getClaudeEffortForModel, input.manager, input.selectedAgent, input.settings]);
@@ -140,11 +149,6 @@ export function useAppSessionActions(input: UseAppSessionActionsInput) {
   const handlePermissionModeChange = useCallback((nextMode: string) => {
     input.settings.setPermissionMode(nextMode);
     input.manager.setActivePermissionMode(nextMode);
-  }, [input.manager, input.settings]);
-
-  const handlePlanModeChange = useCallback((enabled: boolean) => {
-    input.settings.setPlanMode(enabled);
-    input.manager.setActivePlanMode(enabled);
   }, [input.manager, input.settings]);
 
   const handleClaudeModelEffortChange = useCallback((model: string, effort: ClaudeEffort) => {
@@ -167,7 +171,6 @@ export function useAppSessionActions(input: UseAppSessionActionsInput) {
 
   const handleSelectSession = useCallback((sessionId: string) => {
     input.setShowSettings(false);
-    input.settings.setPlanMode(false);
     input.manager.switchSession(sessionId);
   }, [input.manager, input.setShowSettings, input.settings]);
 
@@ -193,7 +196,6 @@ export function useAppSessionActions(input: UseAppSessionActionsInput) {
   }, [input.activeSpaceId, input.manager.refreshSessions, input.projectManager.createDevProject, input.projectManager.projects]);
 
   const handleNavigateToMessage = useCallback((sessionId: string, setScrollToMessageId: (messageId: string) => void, messageId: string) => {
-    input.settings.setPlanMode(false);
     input.manager.switchSession(sessionId);
     setTimeout(() => setScrollToMessageId(messageId), 200);
   }, [input.manager, input.settings]);
@@ -215,7 +217,6 @@ export function useAppSessionActions(input: UseAppSessionActionsInput) {
     handleSend,
     handleModelChange,
     handlePermissionModeChange,
-    handlePlanModeChange,
     handleClaudeModelEffortChange,
     handleStop,
     handleSendQueuedNow,

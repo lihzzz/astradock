@@ -44,6 +44,14 @@ export type {
 } from "./session";
 
 export type {
+  ComposerPredictionContext,
+  ComposerPredictionRequest,
+  ComposerPredictionResult,
+  ComposerPredictionStatus,
+  ComposerPredictionTurn,
+} from "@shared/types/composer-prediction";
+
+export type {
   ConversationRef,
   AttentionKind,
   AttentionStatus,
@@ -206,6 +214,15 @@ export type {
   CodexThreadGoalUpdatedNotification,
   CodexThreadGoalClearedNotification,
 } from "./codex";
+export type {
+  CodexCandyReasoningEffort,
+  CodexCandyTestRequest,
+  CodexCandyTestSample,
+  CodexCandyTestResult,
+  CodexCandyTestError,
+  CodexCandyTestResponse,
+} from "./codex-model-test";
+
 export type {
   CodexFingerprintProbeRequest,
   CodexFingerprintSamplePrompt,

@@ -1,6 +1,6 @@
 # AstraDock
 
-Open-source, multi-engine desktop development workspace for Claude Code, Codex, and ACP agents. Combines persistent and concurrent agent sessions, project workspaces, Git/worktrees, terminal/browser/file tools, task deliverables and acceptance, cross-engine review and handoff, project app runtimes, searchable history, and optional Hindsight memory.
+Open-source, multi-engine desktop development workspace for Claude Code, Codex, and ACP agents. Combines persistent and concurrent agent sessions, project workspaces, Git/worktrees, terminal/browser/file tools, task deliverables and acceptance, cross-engine review and handoff, project app runtimes, searchable history, and optional local SiYuan memory.
 
 ## Naming and data compatibility
 
@@ -593,10 +593,11 @@ The Browser Panel supports a "grab element" feature that attaches DOM elements f
 
 ### Binary Management
 
-Claude CLI and Codex binaries can be managed downloads or user-provided custom paths:
-- `electron/src/lib/claude-binary.ts` — detects Claude CLI binary: checks `AppSettings.claudeBinaryPath` first, then standard install locations, then managed download path
-- `electron/src/lib/codex-binary.ts` — same pattern for Codex binary
-- Users can configure custom binary paths in Settings → Advanced
+Claude CLI and Codex use existing system installations or user-provided custom paths; the app never installs or copies their runtimes:
+- `electron/src/lib/claude-binary.ts` — resolves the configured custom path or detects installed Claude executables. No automatic SDK CLI fallback.
+- `electron/src/lib/codex-binary.ts` — prioritizes the installed Codex Desktop runtime in its original directory and excludes old isolated app-managed copies from automatic detection.
+- `electron/src/lib/binary-discovery.ts` — discovers all PATH matches and common install locations; manual scans asynchronously refresh persisted Windows PATH and validate versions.
+- Users can scan installations or configure custom paths in Settings → Engines. Legacy `managed` settings normalize to `auto`.
 
 ## Reference Documentation
 
@@ -609,6 +610,13 @@ When working on engine-related code, always consult these local docs:
 Always search the web when needed for up-to-date API references, Electron APIs, or third-party package docs.
 
 ## Release Conventions
+
+**Mandatory packaging version rule**:
+
+- Before every packaging run, increase `version` in `package.json` to a version higher than the previous packaged version. Never reuse a packaged version number.
+- This applies to local validation packages and official releases, including `pnpm dist`, `pnpm dist:fast`, `pnpm dist:mac`, `pnpm dist:win`, `pnpm dist:linux`, and direct `electron-builder` invocations.
+- Use a patch increment by default (`pnpm version patch --no-git-tag-version`); use minor / major increments for new features or breaking changes according to semantic versioning.
+- `package.json` is the version source of truth. Changing only a Git tag or artifact filename does not satisfy this rule. Official release tags and release versions must match the package version.
 
 **Title format**: `v{X.Y.Z} — Short descriptive phrase` (e.g., `v0.8.0 — Git Worktrees, ACP Utility Sessions & Streaming Polish`)
 
@@ -725,20 +733,12 @@ Types shared between electron and renderer live in `shared/types/`. Both tsconfi
 
 ### Error Tracking (PostHog)
 
-Two PostHog clients run in parallel, one per process:
+Telemetry is optional (off by default for new installations; existing consent is preserved). Local usage statistics do not depend on telemetry.
 
-1. **Main process** (`posthog-node` in `electron/src/lib/posthog.ts`):
-   - `enableExceptionAutocapture: true` — auto-captures `process.on('uncaughtException')` and `process.on('unhandledRejection')`
-   - `captureException(error, additionalProperties?)` — manual exception capture with stack trace
-   - `captureEvent(event, properties?)` — custom analytics events
-   - Respects `analyticsEnabled` setting, uses anonymous `analyticsUserId`
-
-2. **Renderer process** (`posthog-js` + `@posthog/react` in `src/lib/analytics/posthog.ts`):
-   - Exception autocapture via `defaults: "2026-01-30"` — auto-hooks `window.onerror` and `window.onunhandledrejection`
-   - `PostHogProvider` wraps the app in `main.tsx`
-   - `ErrorBoundary.componentDidCatch` → `posthog.captureException()` for React rendering errors
-   - Starts opted-out (`opt_out_capturing_by_default: true`), syncs to main process settings via `syncAnalyticsSettings()`
-   - Uses same anonymous user ID as main process for cross-process correlation
+- **Main process** (`posthog-node` in `electron/src/lib/posthog.ts`) is the only delivery gateway. Every capture rechecks consent and uses the closed event/property allowlist in `shared/lib/telemetry-privacy.ts`. Free-form names, model strings, tool/server names, paths, prompts, credentials, nested context and unknown properties are dropped.
+- **Errors**: `captureException()` emits a category-only `app_error` event. Original error messages, stacks, causes and component stacks remain local. Raw SDK exception autocapture is disabled; do not re-enable it or call the SDK's exception API directly.
+- **Renderer**: `posthog-js` remains an opted-out compatibility client for `PostHogProvider`, with a deny-all `before_send` hook and session recording disabled. Renderer errors (including ErrorBoundary) use the IPC gateway, not renderer SDK delivery. `syncAnalyticsSettings()` keeps renderer capture disabled.
+- **Local statistics**: `usage:get` is read-only and independently reports history, timing and token availability. Never repair/reset a damaged ledger during a read. JSONL corruption must retain an incomplete flag even on summary-cache hits, and internal dot-directories are not project history.
 
 **Error reporting helpers:**
 

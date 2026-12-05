@@ -1,3 +1,4 @@
+import type { CouncilsApi } from "@shared/types/council";
 import type { ClaudeEvent } from "./protocol";
 import type { CCSessionInfo, ChatFolder, PersistedSession, Project, UIMessage, ClaudeEffort } from "./session";
 import type { Space } from "./spaces";
@@ -6,10 +7,10 @@ import type { ModelInfo, McpServerConfig, McpServerStatus } from "./mcp";
 import type { PermissionUpdate } from "./permissions";
 import type { GitRepoInfo, GitStatus, GitBranch, GitLogEntry } from "@shared/types/git";
 import type { InstalledAgent } from "@shared/types/registry";
-import type { AppSettings, MacBackgroundEffect, ThemeOption } from "@shared/types/settings";
-import type { MemoryFact, MemoryGoldenReport, MemoryProjectConfig, MemoryStatusResult } from "@shared/types/memory";
+import type { AppSettings, EngineBinaryScanResult, MacBackgroundEffect, ThemeOption } from "@shared/types/settings";
+import type { MemoryApi } from "@shared/types/memory";
 import type { SkillsListResult } from "@shared/types/skills";
-import type { UsageRange, UsageReport } from "@shared/types/usage";
+import type { SessionTokenUsage, UsageRange, UsageReport } from "@shared/types/usage";
 import type {
   ACPSessionEvent,
   ACPPermissionEvent,
@@ -28,9 +29,13 @@ import type { CollaborationMode } from "./codex-protocol/CollaborationMode";
 import type { SkillsListEntry } from "./codex-protocol/v2/SkillsListEntry";
 import type { AppInfo } from "./codex-protocol/v2/AppInfo";
 import type { CodexFingerprintProbeRequest, CodexFingerprintProbeResult } from "./codex-fingerprint";
+import type { CodexCandyTestRequest, CodexCandyTestResponse } from "./codex-model-test";
 import type { BackgroundEffectState } from "@shared/types/background-effect";
+import type { ProjectAppsApi } from "@shared/types/project-apps";
+import type { TasksApi } from "@shared/types/tasks";
 import type { SessionMeta as SessionListItem } from "@shared/lib/session-persistence";
 import type { HistoryApi, OperationResult, QuickCaptureApi, SessionBatchApi, SessionResumeSource, ShortcutStatus } from "@shared/types/productivity";
+import type { ComposerPredictionCancelResult, ComposerPredictionRequest, ComposerPredictionResult } from "@shared/types/composer-prediction";
 import type { CollaborationContributeRequest } from "@shared/types/collaboration";
 
 /** Standard IPC result envelope — most IPC calls return this shape. */
@@ -44,6 +49,9 @@ type CodexImageInput = { type: "image"; url: string } | { type: "localImage"; pa
 declare global {
   interface Window {
     claude: {
+      projectApps: ProjectAppsApi;
+      tasks: TasksApi;
+      councils: CouncilsApi;
       getGlassSupported: () => Promise<boolean>;
       getBackgroundEffect: () => Promise<BackgroundEffectState>;
       setTransparency: (enabled: boolean) => Promise<BackgroundEffectState>;
@@ -150,7 +158,8 @@ declare global {
         thinkingEnabled: boolean,
       ) => Promise<IpcResult>;
       version: () => Promise<{ version?: string | null; error?: string }>;
-      binaryStatus: () => Promise<{ installed: boolean; installing: boolean }>;
+      binaryStatus: () => Promise<{ installed: boolean }>;
+      scanBinaries: () => Promise<EngineBinaryScanResult>;
       computerUseStatus: () => Promise<import("@shared/types/computer-use").ComputerUseRuntimeStatus>;
       computerUseRequestPermissions: () => Promise<import("@shared/types/computer-use").ComputerUseRuntimeStatus["permissions"]>;
       projects: {
@@ -164,13 +173,17 @@ declare global {
         reorder: (projectId: string, targetProjectId: string) => Promise<IpcResult>;
       };
       sessions: {
+        historyPage: (query: import("@shared/types/runtime-history").ThreadPageQuery) => Promise<import("@shared/types/runtime-history").HistoryReadResult>;
+        historyChunk: (query: import("@shared/types/runtime-history").ThreadChunkQuery) => Promise<import("@shared/types/runtime-history").HistoryChunkResult>;
+        onFlush: (callback: (id: string) => void) => () => void;
+        flushed: (id: string, error?: string) => void;
         batch: SessionBatchApi;
-        save: (data: PersistedSession, previousSessionId?: string) => Promise<IpcResult>;
+        save: (data: PersistedSession, previousSessionId?: string) => Promise<IpcResult & { revision?: number }>;
         append: (data: Omit<PersistedSession, "messages"> & {
           appendedMessages: UIMessage[];
           messageCount: number;
           lastMessageAt: number;
-        }, previousSessionId?: string) => Promise<IpcResult>;
+        }, previousSessionId?: string) => Promise<IpcResult & { revision?: number }>;
         load: (projectId: string, sessionId: string) => Promise<PersistedSession | null>;
         list: (projectId: string) => Promise<SessionListItem[]>;
         delete: (projectId: string, sessionId: string) => Promise<IpcResult>;
@@ -178,12 +191,10 @@ declare global {
           messageResults: SearchMessageResult[];
           sessionResults: SearchSessionResult[];
         }>;
-        updateMeta: (projectId: string, sessionId: string, patch: {
-          pinned?: boolean;
-          folderId?: string | null;
-          branch?: string;
-          archived?: boolean;
-        }) => Promise<IpcResult>;
+        updateMeta: (projectId: string, sessionId: string, patch: import("@shared/lib/session-persistence").SessionMetadataPatch) => Promise<IpcResult & { revision?: number }>;
+        prepareHandoff: (input: import("@shared/types/session-handoff").PrepareHandoffInput) => Promise<import("@shared/types/session-handoff").HandoffResult>;
+        handoffState: (input: { operationId: string; state: "target_created" | "dispatch_confirmed" | "dispatch_unknown"; targetConversationId: string }) => Promise<{ ok?: boolean; error?: string }>;
+        saveTransferContext: (markdown: string) => Promise<{ filePath: string } | { error: string }>;
         exportMarkdown: (projectId: string, sessionId: string) => Promise<{
           ok?: boolean;
           filePath?: string;
@@ -235,7 +246,7 @@ declare global {
             | { path: string; error: string; content?: undefined; isDir?: undefined }
           >
         >;
-        onChanged: (callback: (data: { cwd: string }) => void) => () => void;
+        onChanged: (callback: (data: { cwd: string; structural?: boolean }) => void) => () => void;
       };
       git: {
         discoverRepos: (projectPath: string) => Promise<GitRepoInfo[]>;
@@ -298,12 +309,16 @@ declare global {
         authenticate: (sessionId: string, methodId: string) => Promise<ACPAuthenticateResult>;
         prompt: (sessionId: string, text: string, images?: unknown[]) => Promise<IpcResult>;
         stop: (sessionId: string) => Promise<IpcResult>;
-        reloadSession: (sessionId: string, mcpServers?: McpServerConfig[], cwd?: string) => Promise<IpcResult & { supportsLoad?: boolean }>;
+        reloadSession: (sessionId: string, mcpServers?: McpServerConfig[], cwd?: string) => Promise<IpcResult & { supportsLoad?: boolean; mcpStatuses?: ACPStatusInfo[] }>;
         reviveSession: (options: { agentId: string; cwd: string; agentSessionId?: string; mcpServers?: McpServerConfig[]; memoryContext?: { projectId: string }; source: SessionResumeSource }) => Promise<{ sessionId?: string; agentSessionId?: string; usedLoad?: boolean; configOptions?: ACPConfigOption[]; mcpStatuses?: ACPStatusInfo[]; error?: string }>;
         cancel: (sessionId: string) => Promise<IpcResult>;
         abortPendingStart: () => Promise<{ ok?: boolean }>;
         respondPermission: (sessionId: string, requestId: string, optionId: string) => Promise<IpcResult>;
         setConfig: (sessionId: string, configId: string, value: string) => Promise<{ configOptions?: ACPConfigOption[]; error?: string }>;
+        getCapabilities: (sessionId: string) => Promise<{ capabilities: import("@agentclientprotocol/sdk").AgentCapabilities; agentName?: string }>;
+        listSessions: (sessionId: string, cursor?: string) => Promise<{ sessions?: import("@agentclientprotocol/sdk").SessionInfo[]; nextCursor?: string | null; error?: string }>;
+        readSession: (sessionId: string, agentSessionId: string) => Promise<{ events?: import("@agentclientprotocol/sdk").SessionNotification[]; error?: string }>;
+        forkSession: (sessionId: string) => Promise<{ agentSessionId?: string; cwd?: string; error?: string }>;
         getConfigOptions: (sessionId: string) => Promise<{ configOptions?: ACPConfigOption[] }>;
         getAvailableCommands: (sessionId: string) => Promise<{ commands?: ACPAvailableCommand[] }>;
         onEvent: (callback: (data: ACPSessionEvent) => void) => () => void;
@@ -369,13 +384,15 @@ declare global {
         }>;
         listModels: () => Promise<{ models: CodexModel[]; error?: string }>;
         fingerprintProbe: (options: CodexFingerprintProbeRequest) => Promise<CodexFingerprintProbeResult | { error: string }>;
+        modelTest: (options: CodexCandyTestRequest) => Promise<CodexCandyTestResponse>;
         authStatus: () => Promise<{ account: unknown; requiresOpenaiAuth: boolean }>;
         login: (sessionId: string, type: "apiKey" | "chatgpt", apiKey?: string) => Promise<unknown>;
         resume: (options: { cwd: string; threadId: string; model?: string; approvalPolicy?: string; sandbox?: "read-only" | "workspace-write" | "danger-full-access"; memoryContext?: { projectId: string }; source: SessionResumeSource }) =>
           Promise<{ sessionId?: string; threadId?: string; goal?: import("@shared/types/codex").CodexThreadGoal | null; goalSupported?: boolean; error?: string }>;
         setModel: (sessionId: string, model: string) => Promise<{ error?: string }>;
         version: () => Promise<{ version?: string; error?: string }>;
-        binaryStatus: () => Promise<{ installed: boolean; downloading: boolean }>;
+        binaryStatus: () => Promise<{ installed: boolean }>;
+        scanBinaries: () => Promise<EngineBinaryScanResult>;
         computerUseStatus: () => Promise<import("@shared/types/codex").CodexComputerUseStatus>;
         onEvent: (callback: (data: CodexSessionEvent) => void) => () => void;
         onApprovalRequest: (callback: (data: CodexServerRequest) => void) => () => void;
@@ -407,32 +424,21 @@ declare global {
         /** Subscribe to settings changes pushed from the main process. */
         onChanged: (callback: (settings: AppSettings) => void) => () => void;
       };
+      composerPrediction: {
+        request: (request: ComposerPredictionRequest) => Promise<ComposerPredictionResult>;
+        cancel: (requestId: string) => Promise<ComposerPredictionCancelResult>;
+      };
       skills: {
         list: () => Promise<SkillsListResult>;
       };
-      memory: {
-        getStatus: () => Promise<MemoryStatusResult>;
-        setLlmKey: (key: string) => Promise<IpcResult & { hasLlmKey?: boolean }>;
-        clearLlmKey: () => Promise<IpcResult>;
-        testConnection: (key?: string) => Promise<{ ok: boolean; error?: string }>;
-        daemonStart: () => Promise<{ ok?: boolean; error?: string; status?: MemoryStatusResult }>;
-        daemonStop: () => Promise<{ ok?: boolean; error?: string }>;
-        daemonInstallDeps: () => Promise<{ ok?: boolean; error?: string; status?: MemoryStatusResult }>;
-        listDocuments: (bankId: string) => Promise<{ documents?: unknown[]; total?: number; error?: string }>;
-        listMemories: (bankId: string) => Promise<{ memories?: MemoryFact[]; total?: number; error?: string }>;
-        updateMemory: (bankId: string, memoryId: string, patch: Record<string, unknown>) => Promise<IpcResult>;
-        runGoldenSet: (bankId: string) => Promise<{ report?: MemoryGoldenReport; error?: string }>;
-        deleteDocument: (bankId: string, documentId: string) => Promise<IpcResult>;
-        retainManual: (sessionId: string, content: string) => Promise<IpcResult>;
-        getProjectConfig: (projectId: string) => Promise<MemoryProjectConfig | { error: string }>;
-        setProjectConfig: (projectId: string, patch: Partial<MemoryProjectConfig>) => Promise<MemoryProjectConfig | { error: string }>;
-      };
+      memory: MemoryApi;
       analytics: {
         /** Fire-and-forget analytics event via the main process PostHog client. */
         capture: (event: string, properties?: Record<string, unknown>) => void;
       };
       usage: {
         get: (days: UsageRange) => Promise<{ data?: UsageReport; error?: string }>;
+        getSessionTokens: (sessionId: string) => Promise<{ data?: SessionTokenUsage; error?: string }>;
         activity: (start: number, end: number) => void;
       };
       shortcuts: { getStatus: () => Promise<OperationResult<ShortcutStatus[]>> };

@@ -1,9 +1,10 @@
 import { lazy, memo, Suspense, useEffect, useState, useMemo, useCallback, createContext, useContext, type ReactNode, type MouseEvent as ReactMouseEvent } from "react";
 import { AlertCircle, Brain, ChevronDown, ChevronUp, Clock, Crosshair, File, Folder, Info, RotateCcw, Send, Undo2, Users, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
+import { MarkdownFileLink } from "./MarkdownFileLink";
+import { markdownUrlTransform } from "@/lib/markdown-links";
 import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
-import rehypeKatex from "rehype-katex";
+import { useThrottledStreamingText } from "@/hooks/useThrottledStreamingText";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   DropdownMenu,
@@ -27,8 +28,12 @@ import {
 } from "@/components/lib/chat-layout";
 
 // Stable references to avoid re-creating on every render
-const REMARK_PLUGINS = [remarkGfm, remarkMath];
-const REHYPE_PLUGINS = [rehypeKatex];
+const REMARK_PLUGINS = [remarkGfm];
+const MathMarkdown = lazy(() => import("./MathMarkdown").then(module => ({ default: module.MathMarkdown })));
+const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
+  const plain = <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MD_COMPONENTS} urlTransform={markdownUrlTransform}>{content}</ReactMarkdown>;
+  return content.includes("$") ? <Suspense fallback={plain}><MathMarkdown content={content} components={MD_COMPONENTS} /></Suspense> : plain;
+});
 
 const AUTO_RETRY_BUTTON_CLASS = "rounded-full px-1.5 py-0.5 text-foreground/60 transition-colors hover:bg-foreground/[0.08] hover:text-foreground";
 
@@ -212,60 +217,8 @@ const MermaidDiagram = lazy(() =>
 const IsBlockCodeContext = createContext(false);
 const IsStreamingMarkdownContext = createContext(false);
 
-function parseFileHref(href: string): { filePath: string; line?: number } | null {
-  if (!href) return null;
-
-  try {
-    const url = new URL(href);
-    if (url.protocol !== "file:") return null;
-    const filePath = decodeURIComponent(url.pathname);
-    const hashLine = /^#L(\d+)$/i.exec(url.hash)?.[1];
-    const line = hashLine ? Number(hashLine) : undefined;
-    return { filePath, line };
-  } catch {
-    // Not an absolute URL; continue with path-like fallback.
-  }
-
-  if (
-    href.startsWith("/") ||
-    href.startsWith("./") ||
-    href.startsWith("../") ||
-    /^[A-Za-z]:[\\/]/.test(href)
-  ) {
-    const [, pathPart, linePart] = href.match(/^(.*?)(?::(\d+))?$/) ?? [];
-    if (pathPart) {
-      return { filePath: pathPart, line: linePart ? Number(linePart) : undefined };
-    }
-  }
-
-  return null;
-}
-
 const MD_COMPONENTS: Components = {
-  a({ href, children, ...props }) {
-    const onClick: React.MouseEventHandler<HTMLAnchorElement> = (event) => {
-      if (!href || href.startsWith("#")) return;
-      event.preventDefault();
-      const fileTarget = parseFileHref(href);
-      if (fileTarget) {
-        void window.claude.openInEditor(fileTarget.filePath, fileTarget.line);
-        return;
-      }
-      void window.claude.openExternal(href);
-    };
-
-    return (
-      <a
-        {...props}
-        href={href}
-        onClick={onClick}
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        {children}
-      </a>
-    );
-  },
+  a: MarkdownFileLink,
   code: CodeBlock,
   // Strip the <pre> wrapper but signal block context to CodeBlock
   pre({ children }) {
@@ -358,7 +311,7 @@ interface MessageBubbleProps {
   onSendQueuedNow?: (messageId: string) => void;
   /** Called when user removes a queued user message before it is sent */
   onUnqueueQueued?: (messageId: string) => void;
-  /** Called when a retryable system error should submit the failed user turn again. */
+  /** Called when a failed or interrupted turn should be retried/continued. */
   onRetry?: (errorMessageId: string) => void | Promise<void>;
   /** Scheduled auto-retry for this error — replaces the manual Retry button with a countdown. */
   autoRetry?: AutoRetryState | null;
@@ -387,7 +340,8 @@ export const MessageBubble = memo(function MessageBubble({
   const [rememberMenu, setRememberMenu] = useState<{ x: number; y: number } | null>(null);
   const time = useMemo(() => new Date(message.timestamp).toLocaleTimeString(), [message.timestamp]);
   const displayContent = useMemo(() => isUser ? (message.displayContent ?? stripFileContext(message.content)) : message.content, [isUser, message.content, message.displayContent]);
-  const markdownContent = useMemo(() => normalizeMathDelimiters(message.content), [message.content]);
+  const displayedMarkdown = useThrottledStreamingText(message.content, message.role === "assistant" && !!message.isStreaming);
+  const markdownContent = useMemo(() => isUser ? "" : normalizeMathDelimiters(displayedMarkdown), [displayedMarkdown, isUser]);
   const [isUserMessageExpanded, setIsUserMessageExpanded] = useChatPersistedState(
     `user-message:${message.id}`,
     false,
@@ -426,11 +380,13 @@ export const MessageBubble = memo(function MessageBubble({
   // splits trailing text nodes into [old | animated-new] before each paint.
   const proseRef = useStreamingTextReveal(
     message.role === "assistant" ? message.isStreaming : undefined,
-    message.role === "assistant" ? message.content : "",
+    message.role === "assistant" ? displayedMarkdown : "",
   );
 
   if (message.role === "system") {
     const isError = message.isError;
+    const canRetry = !!onRetry && ((isError && message.retryable) || message.continuable);
+    const isContinuation = !!message.continuable;
     return (
       <div className={cn(
         "mx-auto max-w-3xl px-4 py-1 text-center text-xs",
@@ -439,21 +395,21 @@ export const MessageBubble = memo(function MessageBubble({
         <div className="inline-flex items-center gap-1.5">
           {isError ? <AlertCircle className="h-3 w-3" /> : <Info className="h-3 w-3" />}
           {message.content}
-          {isError && message.retryable && onRetry && (
+          {canRetry && (
             autoRetry?.errorMessageId === message.id ? (
               <AutoRetryCountdown
                 autoRetry={autoRetry}
-                onRetryNow={() => void onRetry(message.id)}
+                onRetryNow={() => void onRetry!(message.id)}
                 onCancel={onCancelAutoRetry}
               />
             ) : (
               <button
                 type="button"
                 className="ms-1 inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] text-foreground/60 transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
-                onClick={() => void onRetry(message.id)}
+                onClick={() => void onRetry!(message.id)}
               >
                 <RotateCcw className="h-3 w-3" />
-                Retry
+                {isContinuation ? "Continue" : "Retry"}
               </button>
             )
           )}
@@ -603,7 +559,8 @@ export const MessageBubble = memo(function MessageBubble({
 
   return (
     <div
-      className={cn("group/assistant flex justify-start", CHAT_ROW_CLASS)}
+      className={cn("group/assistant flex justify-start", CHAT_ROW_CLASS, message.phase === "final_answer" && "mt-3")}
+      data-message-phase={message.phase ?? undefined}
       data-continuation={isContinuation || undefined}
       onContextMenu={handleRememberContextMenu}
     >
@@ -619,7 +576,8 @@ export const MessageBubble = memo(function MessageBubble({
                 </span>
               </div>
             ) : null}
-              <div className={assistantTurnDividerLabel ? "inline-block min-w-0 max-w-full" : undefined}>
+              <div className={cn(assistantTurnDividerLabel && "inline-block min-w-0 max-w-full", message.phase === "commentary" && "border-s-2 border-border ps-3")}>
+                {message.phase && <div className="mb-1.5 text-[11px] font-medium tracking-wide text-muted-foreground">{message.phase === "commentary" ? "Progress" : "Response"}</div>}
                 {showThinking && message.thinking && (
                   <ThinkingBlock
                     thinking={message.thinking}
@@ -644,16 +602,11 @@ export const MessageBubble = memo(function MessageBubble({
                     className={cn(
                       "flow-root prose dark:prose-invert prose-sm max-w-none text-foreground [&_li::marker]:text-foreground dark:[&_li::marker]:text-foreground/70",
                       CHAT_PROSE_EDGE_CLASS,
+                      message.phase === "commentary" && "text-muted-foreground prose-headings:text-muted-foreground prose-strong:text-foreground/80",
                     )}
                   >
                     <IsStreamingMarkdownContext.Provider value={!!message.isStreaming}>
-                      <ReactMarkdown
-                        remarkPlugins={REMARK_PLUGINS}
-                        rehypePlugins={REHYPE_PLUGINS}
-                        components={MD_COMPONENTS}
-                      >
-                        {markdownContent}
-                      </ReactMarkdown>
+                      <MarkdownContent content={markdownContent} />
                     </IsStreamingMarkdownContext.Provider>
                   </div>
                 ) : null}
@@ -670,6 +623,7 @@ export const MessageBubble = memo(function MessageBubble({
     </div>
   );
 }, (prev, next) =>
+  prev.message.phase === next.message.phase &&
   prev.message.content === next.message.content &&
   prev.message.thinking === next.message.thinking &&
   prev.message.isStreaming === next.message.isStreaming &&
@@ -677,6 +631,7 @@ export const MessageBubble = memo(function MessageBubble({
   prev.message.images === next.message.images &&
   prev.message.isError === next.message.isError &&
   prev.message.retryable === next.message.retryable &&
+  prev.message.continuable === next.message.continuable &&
   prev.message.checkpointId === next.message.checkpointId &&
   prev.message.isQueued === next.message.isQueued &&
   prev.message.collaboration?.memberId === next.message.collaboration?.memberId &&

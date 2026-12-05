@@ -1,8 +1,10 @@
+import type { CodexAgentCardData } from "@shared/types/codex-subagents";
 import type { ToolUseResult } from "./protocol";
 import type { EngineId } from "./engine";
 import type { ImageAttachment } from "./attachments";
 import type { ContextUsage } from "./mcp";
 import type { CodexThreadGoal } from "./codex";
+import type { ProjectAppSessionOrigin, WorkspaceBinding } from "@shared/types/workspace";
 import type { SessionCollaboration } from "@shared/types/collaboration";
 
 // ── Effort ──
@@ -25,7 +27,23 @@ export interface SubagentToolStep {
   toolError?: boolean;
 }
 
+export interface ToolExecutionState {
+  status: "inProgress" | "completed" | "failed" | "declined" | "interrupted";
+  durationMs?: number;
+  exitCode?: number;
+}
+
 export interface UIMessage {
+  /** Absent in older sessions and engines without phase-aware messages. */
+  phase?: import("@shared/types/codex-protocol/MessagePhase").MessagePhase | null;
+  codexItemId?: string;
+  turnId?: string;
+  toolState?: ToolExecutionState;
+  commandExecution?: {
+    actions: import("@shared/types/codex-protocol/v2/CommandAction").CommandAction[];
+    cwd: string;
+    processId: string | null;
+  };
   id: string;
   role: "user" | "assistant" | "tool_call" | "tool_result" | "system" | "summary";
   content: string;
@@ -36,6 +54,8 @@ export interface UIMessage {
   thinkingComplete?: boolean;
   isStreaming?: boolean;
   timestamp: number;
+  /** Codex collaboration call plus independently tracked target agent states. */
+  codexAgent?: CodexAgentCardData;
   subagentId?: string;
   subagentSteps?: SubagentToolStep[];
   subagentStatus?: "running" | "completed";
@@ -51,6 +71,8 @@ export interface UIMessage {
   isError?: boolean;
   /** When true, the failed turn can be submitted again from the chat. */
   retryable?: boolean;
+  /** When true, a manually interrupted turn can be continued from its current state. */
+  continuable?: boolean;
   /** SDK checkpoint UUID -- when present, files can be reverted to the state before this message */
   checkpointId?: string;
   /** When true, this user message is waiting in the queue -- not yet sent to the agent */
@@ -103,6 +125,9 @@ export interface ChatFolder {
 
 /** Fields shared between live and persisted session representations. */
 export interface SessionBase {
+  /** Fixed execution directory for application-linked conversations. */
+  workspaceBinding?: WorkspaceBinding;
+  origin?: ProjectAppSessionOrigin;
   /** Stable logical id shared by revived/forked runtime sessions. */
   conversationId?: string;
   id: string;
@@ -146,6 +171,7 @@ export interface ChatSession extends SessionBase {
 }
 
 export interface PersistedSession extends SessionBase {
+  persistenceRevision?: number;
   messages: UIMessage[];
   contextUsage?: ContextUsage | null;
   codexGoal?: CodexThreadGoal | null;

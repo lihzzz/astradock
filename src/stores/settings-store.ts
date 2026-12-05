@@ -30,7 +30,6 @@ function normalizeHistoryPreferences(value: unknown): HistoryPreferences {
 
 const DEFAULT_MODEL = "default";
 const DEFAULT_PERMISSION_MODE = "default";
-const DEFAULT_PLAN_MODE = true;
 const DEFAULT_CLAUDE_EFFORT: ClaudeEffort = "high";
 export const DEFAULT_ENGINE_MODELS: Record<EngineId, string> = {
   claude: DEFAULT_MODEL,
@@ -56,7 +55,7 @@ const MIN_BOTTOM_HEIGHT = 120;
 const MAX_BOTTOM_HEIGHT = 600;
 const DEFAULT_BOTTOM_HEIGHT = 250;
 
-const DEFAULT_TOOL_ORDER: ToolId[] = ["terminal", "git", "browser", "files", "project-files", "mcp", "fingerprint"];
+const DEFAULT_TOOL_ORDER: ToolId[] = ["terminal", "git", "browser", "files", "project-files", "mcp", "memory", "fingerprint"];
 const VALID_TOOL_IDS = new Set<ToolId>([
   "terminal",
   "browser",
@@ -66,7 +65,7 @@ const VALID_TOOL_IDS = new Set<ToolId>([
   "tasks",
   "agents",
   "mcp",
-  "fingerprint",
+  "memory", "fingerprint",
 ]);
 
 const IS_MAC_PLATFORM = typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
@@ -142,13 +141,14 @@ interface GlobalSettingsState {
   ambientVolume: number;
   /** Soft tick sound while the active session streams output */
   streamTickEnabled: boolean;
+  /** Show a model-generated next-message hint after a turn completes. */
+  composerPredictionsEnabled: boolean;
   islandLayout: boolean;
   islandShine: boolean;
   /** The native macOS background material (liquid-glass or vibrancy) — never "off" */
   macNativeBackgroundEffect: Exclude<MacBackgroundEffect, "off">;
   /** Whether transparency is enabled (combines with macNativeBackgroundEffect to derive macBackgroundEffect) */
   transparency: boolean;
-  planMode: boolean;
   permissionMode: string;
   acpPermissionBehavior: AcpPermissionBehavior;
   thinking: boolean;
@@ -184,11 +184,11 @@ interface SettingsActions {
   setAmbientSound: (mode: AmbientSoundMode) => void;
   setAmbientVolume: (volume: number) => void;
   setStreamTickEnabled: (on: boolean) => void;
+  setComposerPredictionsEnabled: (on: boolean) => void;
   setIslandLayout: (enabled: boolean) => void;
   setIslandShine: (enabled: boolean) => void;
   setMacBackgroundEffect: (effect: MacBackgroundEffect) => void;
   setTransparency: (enabled: boolean) => void;
-  setPlanMode: (enabled: boolean) => void;
   setPermissionMode: (mode: string) => void;
   setAcpPermissionBehavior: (b: AcpPermissionBehavior) => void;
   setThinking: (on: boolean) => void;
@@ -343,16 +343,6 @@ function readLegacyGlobalSettings(): GlobalSettingsState {
   const theme: ThemePreference =
     (themeRaw === "light" || themeRaw === "dark" || themeRaw === "system" || themeRaw === "auto") ? themeRaw : "dark";
 
-  // Plan mode with legacy migration
-  let planMode = DEFAULT_PLAN_MODE;
-  const storedPlanMode = localStorage.getItem("harnss-plan-mode");
-  if (storedPlanMode !== null) {
-    planMode = storedPlanMode === "true";
-  } else {
-    const legacyPermission = localStorage.getItem("harnss-permission-mode");
-    if (legacyPermission === "plan") planMode = true;
-  }
-
   // Permission mode with legacy migration
   const storedPermission = localStorage.getItem("harnss-permission-mode");
   const permissionMode = (!storedPermission || storedPermission === "plan") ? DEFAULT_PERMISSION_MODE : storedPermission;
@@ -386,17 +376,17 @@ function readLegacyGlobalSettings(): GlobalSettingsState {
     ambientSound: "off",
     ambientVolume: 0.3,
     streamTickEnabled: false,
+    composerPredictionsEnabled: true,
     islandLayout: readLegacyBool("harnss-island-layout", true),
     islandShine: readLegacyBool("harnss-island-shine", true),
     macNativeBackgroundEffect: "liquid-glass",
     transparency: readLegacyBool("harnss-transparency", true),
-    planMode,
     permissionMode,
     acpPermissionBehavior,
     thinking: readLegacyBool("harnss-thinking", true),
     claudeEffort,
     autoGroupTools: readLegacyBool("harnss-auto-group-tools", true),
-    avoidGroupingEdits: readLegacyBool("harnss-avoid-grouping-edits", false),
+    avoidGroupingEdits: readLegacyBool("harnss-avoid-grouping-edits", true),
     autoExpandTools: readLegacyBool("harnss-auto-expand-tools", false),
     expandEditToolCallsByDefault: readLegacyBool("harnss-expand-edit-tool-calls-by-default", true),
     transparentToolPicker: readLegacyBool("harnss-transparent-tool-picker", false),
@@ -549,17 +539,17 @@ export const useSettingsStore = create<SettingsStore>()(
       ambientSound: "off" as AmbientSoundMode,
       ambientVolume: 0.3,
       streamTickEnabled: false,
+      composerPredictionsEnabled: true,
       islandLayout: true,
       islandShine: true,
       macNativeBackgroundEffect: "liquid-glass",
       transparency: true,
-      planMode: DEFAULT_PLAN_MODE,
       permissionMode: DEFAULT_PERMISSION_MODE,
       acpPermissionBehavior: "ask",
       thinking: true,
       claudeEffort: DEFAULT_CLAUDE_EFFORT,
       autoGroupTools: true,
-      avoidGroupingEdits: false,
+      avoidGroupingEdits: true,
       autoExpandTools: false,
       expandEditToolCallsByDefault: true,
       transparentToolPicker: false,
@@ -610,6 +600,8 @@ export const useSettingsStore = create<SettingsStore>()(
 
       setStreamTickEnabled: (on) => set({ streamTickEnabled: on }),
 
+      setComposerPredictionsEnabled: (on) => set({ composerPredictionsEnabled: on }),
+
       setIslandLayout: (enabled) => set({ islandLayout: enabled }),
 
       setIslandShine: (enabled) => set({ islandShine: enabled }),
@@ -630,12 +622,10 @@ export const useSettingsStore = create<SettingsStore>()(
         }
       },
 
-      setPlanMode: (enabled) => set({ planMode: enabled }),
-
       setPermissionMode: (mode) => {
-        // Legacy: treat "plan" as enabling the dedicated plan toggle
+        // Legacy: "plan" used to be a dedicated toggle -- fall back to default
         if (mode === "plan") {
-          set({ planMode: true, permissionMode: DEFAULT_PERMISSION_MODE });
+          set({ permissionMode: DEFAULT_PERMISSION_MODE });
           return;
         }
         set({ permissionMode: mode });
@@ -796,11 +786,11 @@ export const useSettingsStore = create<SettingsStore>()(
         ambientSound: state.ambientSound,
         ambientVolume: state.ambientVolume,
         streamTickEnabled: state.streamTickEnabled,
+        composerPredictionsEnabled: state.composerPredictionsEnabled,
         islandLayout: state.islandLayout,
         islandShine: state.islandShine,
         macNativeBackgroundEffect: state.macNativeBackgroundEffect,
         transparency: state.transparency,
-        planMode: state.planMode,
         permissionMode: state.permissionMode,
         acpPermissionBehavior: state.acpPermissionBehavior,
         thinking: state.thinking,

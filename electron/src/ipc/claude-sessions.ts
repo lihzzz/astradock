@@ -1,3 +1,4 @@
+import { observeMemoryEvent, recordMemoryDispatch } from "../lib/memory/runtime";
 import { BrowserWindow, ipcMain } from "electron";
 import crypto from "crypto";
 import fs from "fs";
@@ -5,22 +6,27 @@ import os from "os";
 import { log } from "../lib/logger";
 import { safeSend } from "../lib/safe-send";
 import { AsyncChannel } from "../lib/async-channel";
-import { getSDK, clientAppEnv, getCliPath } from "../lib/sdk";
+import { getSDK, clientAppEnv } from "../lib/sdk";
 import type { QueryHandle } from "../lib/sdk";
-import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { SDKUserMessage, PermissionMode } from "@anthropic-ai/claude-agent-sdk";
 import { getMcpAuthHeaders } from "../lib/mcp-oauth-flow";
 import { getClaudeModelsCache, setClaudeModelsCache } from "../lib/claude-model-cache";
+import type { CachedModelInfo } from "../lib/claude-model-cache";
 import { reportError } from "../lib/error-utils";
 import { buildSdkMcpConfig } from "@shared/lib/mcp-config";
 import type { McpServerInput } from "@shared/lib/mcp-config";
-import { getClaudeBinaryMetadata, getClaudeBinaryPath, getClaudeBinaryStatus, getClaudeVersion } from "../lib/claude-binary";
+import { getClaudeBinaryPath, getClaudeBinaryStatus, getClaudeVersion, scanClaudeBinaries } from "../lib/claude-binary";
 import { captureEvent } from "../lib/posthog";
 import { withComputerUseMcpServer } from "../lib/computer-use-runtime";
-import { withHindsightMcpServers, registerMemorySession, unregisterMemorySession, beforeMemorySend, observeClaudeEvent, completeMemoryTurn } from "../lib/memory/service";
+import { withMemoryMcpServers, registerMemorySession, unregisterMemorySession, cancelMemoryTurn, beforeMemorySend, isMemoryTool } from "../lib/memory/service";
 import { beginUsageTurn, endUsageTurn, stopUsageSession } from "../lib/usage";
+import { bindSessionTokenUsage, createClaudeTokenObserver } from "../lib/token-usage";
+import { observeClaudeTaskEvent } from "../lib/tasks/engine-events";
+import { taskRuntimeEvents } from "../lib/tasks/runtime-events";
 import { getSessionRepository } from "../lib/session-service";
 import type { SessionRuntimeLease } from "../lib/session-repository";
 import type { SessionResumeSource } from "@shared/types/productivity";
+import { cancelProjectAppAgentPermissions, registerProjectAppAgentSession, revokeProjectAppAgentSession, withProjectAppMcpServer } from "../lib/project-apps/agent-bridge";
 
 /** SDK options for file checkpointing — enables Write/Edit/NotebookEdit revert support */
 function fileCheckpointOptions(): Record<string, unknown> {
@@ -40,7 +46,7 @@ interface PendingPermission {
 }
 
 interface SessionEntry {
-  channel: AsyncChannel<unknown>;
+  channel: AsyncChannel<SDKUserMessage>;
   queryHandle: QueryHandle | null;
   eventCounter: number;
   pendingPermissions: Map<string, PendingPermission>;
@@ -62,7 +68,8 @@ function assertClaudeSessionActive(sessionId: string, session: SessionEntry): vo
 }
 
 async function stopSession(sessionId: string, reason: string): Promise<void> {
-  stopUsageSession(sessionId);
+  revokeProjectAppAgentSession(sessionId);
+  stopUsageSession(sessionId);  taskRuntimeEvents.stop(sessionId);
   const session = sessions.get(sessionId);
   if (!session) return;
   session.stopping = true;
@@ -74,7 +81,7 @@ async function stopSession(sessionId: string, reason: string): Promise<void> {
   if (!session.queryHandle) {
     sessions.delete(sessionId);
     session.runtimeLease?.release();
-    unregisterMemorySession(sessionId);
+    unregisterMemorySession(sessionId); revokeProjectAppAgentSession(sessionId);
     return;
   }
   const deadline = Date.now() + 5_000;
@@ -115,7 +122,7 @@ async function setSessionPermissionMode(
   if (!session.queryHandle) {
     throw new Error("No active query handle");
   }
-  await session.queryHandle.setPermissionMode(permissionMode);
+  await session.queryHandle.setPermissionMode(parsePermissionMode(permissionMode));
   if (session.startOptions) {
     session.startOptions.permissionMode = permissionMode;
   }
@@ -136,10 +143,18 @@ async function enforcePermissionMode(
 ): Promise<void> {
   if (!permissionMode || permissionMode === "default") return;
   try {
-    await queryHandle.setPermissionMode(permissionMode);
+    await queryHandle.setPermissionMode(parsePermissionMode(permissionMode));
     log("PERMISSION_MODE_ENFORCED", `session=${sessionId.slice(0, 8)} mode=${permissionMode} (${context})`);
   } catch (err) {
     reportError("PERMISSION_MODE_ENFORCE_ERR", err, { engine: "claude", sessionId, permissionMode, context });
+  }
+}
+
+function parsePermissionMode(value: string): PermissionMode {
+  switch (value) {
+    case "default": case "acceptEdits": case "bypassPermissions": case "plan": case "dontAsk": case "auto":
+      return value;
+    default: throw new Error(`Unsupported Claude permission mode: ${value}`);
   }
 }
 
@@ -278,6 +293,8 @@ function startEventLoop(
   // Maps tool_use_id → tool name, populated from assistant events so tool_result events can
   // reference the name when capturing analytics.
   const toolNameMap = new Map<string, string>();
+  // Forks also inherit cumulative modelUsage from their source transcript.
+  const tokenObserver = createClaudeTokenObserver(!!session.startOptions?.resume, sessionId);
   let deltaCounter = 0;
   (async () => {
     try {
@@ -302,7 +319,8 @@ function startEventLoop(
         if (msgObj.type === "user" || msgObj.type === "result") {
           log("EVENT_FULL", message);
         }
-        observeClaudeEvent(sessionId, msgObj);
+        tokenObserver.observe(msgObj);
+        if (!session.stopping) { observeClaudeTaskEvent(sessionId, msgObj); observeMemoryEvent(sessionId,"claude",msgObj); }
         if (msgObj.type === "system" && typeof msgObj.task_id === "string") {
           if (msgObj.subtype === "task_started") beginUsageTurn(sessionId, `task:${msgObj.task_id}`);
           if (msgObj.subtype === "task_notification") endUsageTurn(sessionId, `task:${msgObj.task_id}`);
@@ -326,7 +344,6 @@ function startEventLoop(
 
         // Track session completion on result events
         if (msgObj.type === "result") {
-          void completeMemoryTurn(sessionId);
           void captureEvent("session_completed", {
             engine: "claude",
             total_cost: msgObj.total_cost_usd,
@@ -357,16 +374,17 @@ function startEventLoop(
       }
     } catch (err) {
       queryError = reportError("QUERY_ERROR", err, { engine: "claude", sessionId });
+      if (!session.stopping && taskRuntimeEvents.get(sessionId)?.status === "running") taskRuntimeEvents.publish(sessionId, "claude", "failed", queryError);
       log("QUERY_ERROR", `${logPrefix} stopping=${!!session.stopping} reason=${session.stopReason ?? "none"}`);
     } finally {
       session.runtimeLease?.release();
       const ownsSession = sessions.get(sessionId) === session;
       if (ownsSession) {
         sessions.delete(sessionId);
-        unregisterMemorySession(sessionId);
+        unregisterMemorySession(sessionId); revokeProjectAppAgentSession(sessionId);
       }
       if (!session.restarting && ownsSession) {
-        stopUsageSession(sessionId);
+        stopUsageSession(sessionId);        taskRuntimeEvents.stop(sessionId);
         // Requested stop: treat teardown errors as clean exit
         const stopRequested = session.stopping;
         const exitCode = (queryError && !stopRequested) ? 1 : 0;
@@ -416,23 +434,21 @@ function buildThinkingConfig(): { type: "adaptive" } {
   return { type: "adaptive" };
 }
 
-function logSdkCliPath(context: string, cliPath?: string): void {
-  if (cliPath) {
-    log("SDK_CLI_PATH", `${context} path=${cliPath}`);
-    return;
-  }
-  log("SDK_CLI_PATH", `${context} unresolved; relying on SDK fallback`);
+function logSdkCliPath(context: string, cliPath: string): void {
+  log("SDK_CLI_PATH", `${context} path=${cliPath}`);
 }
 
-let modelsRevalidationPromise: Promise<{ models: Array<Record<string, unknown>>; updatedAt?: number; error?: string }> | null = null;
+type ModelsRevalidationResult = { models: CachedModelInfo[]; updatedAt?: number; error?: string };
+let modelsRevalidationPromise: Promise<ModelsRevalidationResult> | null = null;
 
 /** Read credential configuration without sending a user turn or retaining account details. */
 export async function hasConfiguredClaudeAccount(cwd: string): Promise<boolean> {
+  const cliPath = await getClaudeBinaryPath();
   const query = await getSDK();
   const channel = new AsyncChannel<SDKUserMessage>();
   const handle = query({ prompt: channel, options: {
     cwd, settingSources: ["user", "project", "local"],
-    pathToClaudeCodeExecutable: getClaudeBinaryMetadata({ installIfMissing: false, allowSdkFallback: true })?.path,
+    pathToClaudeCodeExecutable: cliPath,
     env: { ...process.env, ...clientAppEnv() },
   } });
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -450,103 +466,44 @@ export async function hasConfiguredClaudeAccount(cwd: string): Promise<boolean> 
   }
 }
 
-async function revalidateClaudeModelsCache(cwd?: string): Promise<{ models: Array<Record<string, unknown>>; updatedAt?: number; error?: string }> {
+async function revalidateClaudeModelsCache(cwd?: string): Promise<ModelsRevalidationResult> {
   if (modelsRevalidationPromise) return modelsRevalidationPromise;
 
   modelsRevalidationPromise = (async () => {
     const existing = getClaudeModelsCache();
+    const cliPath = await getClaudeBinaryPath();
     const query = await getSDK();
-    const binary = getClaudeBinaryMetadata({ installIfMissing: false, allowSdkFallback: true });
-    const sdkCliPath = getCliPath();
-    const selectedCliPath = binary?.path;
-
-    type RevalidationAttempt = {
-      cliPath?: string;
-      label: string;
-    };
-
-    const attempts: RevalidationAttempt[] = [{
-      cliPath: selectedCliPath,
-      label: binary ? `strategy=${binary.strategy}` : "strategy=unresolved",
-    }];
-
-    const shouldRetryWithBundledCli =
-      !!sdkCliPath &&
-      sdkCliPath !== selectedCliPath &&
-      binary?.source === "auto" &&
-      binary.strategy !== "custom" &&
-      binary.strategy !== "sdk-fallback";
-
-    if (shouldRetryWithBundledCli) {
-      attempts.push({
-        cliPath: sdkCliPath,
-        label: "strategy=bundled-retry",
-      });
-    }
-
-    let lastError = "";
-    for (const [index, attempt] of attempts.entries()) {
-      let queryHandle: QueryHandle | null = null;
-      const channel = new AsyncChannel<unknown>();
-
-      try {
-        logSdkCliPath(`models-revalidate attempt=${index + 1} ${attempt.label}`, attempt.cliPath);
-        const version = attempt.cliPath ? await getClaudeVersion(attempt.cliPath) : null;
-        if (version) {
-          log("CLAUDE_VERSION", `models-revalidate attempt=${index + 1} ${attempt.label} version=${version}`);
-        }
-
-        const queryOptions: Record<string, unknown> = {
-          cwd: cwd?.trim() || os.homedir(),
-          includePartialMessages: true,
-          thinking: buildThinkingConfig(),
-          settingSources: ["user", "project", "local"],
-          pathToClaudeCodeExecutable: attempt.cliPath,
-          ...fileCheckpointOptions(),
-          stderr: (data: string) => {
-            const trimmed = data.trim();
-            if (!trimmed) return;
-            log("MODELS_CACHE_STDERR", `attempt=${index + 1} ${attempt.label} ${trimmed}`);
-          },
-        };
-
-        queryHandle = query({ prompt: channel, options: queryOptions });
-        if (!queryHandle.supportedModels) {
-          return { models: existing.models, updatedAt: existing.updatedAt };
-        }
-
-        const models = await queryHandle.supportedModels();
-        if (Array.isArray(models) && models.length > 0) {
-          const next = setClaudeModelsCache(models);
-          if (index > 0) {
-            log("MODELS_CACHE_REVALIDATE_FALLBACK", `Recovered via ${attempt.label}`);
-          }
-          return { models: next.models, updatedAt: next.updatedAt };
-        }
-
-        return { models: existing.models, updatedAt: existing.updatedAt };
-      } catch (err) {
-        lastError = reportError("MODELS_CACHE_REVALIDATE_ERR", err, {
-          engine: "claude",
-          attempt: index + 1,
-          cliStrategy: attempt.label,
-        });
-        if (index === attempts.length - 1) {
-          return { models: existing.models, updatedAt: existing.updatedAt, error: lastError };
-        }
-      } finally {
-        channel.close();
-        if (queryHandle) {
-          try {
-            queryHandle.close();
-          } catch {
-            // Ignore cleanup errors
-          }
-        }
+    const channel = new AsyncChannel<SDKUserMessage>();
+    let queryHandle: QueryHandle | null = null;
+    try {
+      logSdkCliPath("models-revalidate", cliPath);
+      const version = await getClaudeVersion(cliPath);
+      if (version) log("CLAUDE_VERSION", `models-revalidate version=${version}`);
+      queryHandle = query({ prompt: channel, options: {
+        cwd: cwd?.trim() || os.homedir(),
+        includePartialMessages: true,
+        thinking: buildThinkingConfig(),
+        settingSources: ["user", "project", "local"],
+        pathToClaudeCodeExecutable: cliPath,
+        ...fileCheckpointOptions(),
+        stderr: (data: string) => {
+          const trimmed = data.trim();
+          if (trimmed) log("MODELS_CACHE_STDERR", trimmed);
+        },
+      } });
+      if (!queryHandle.supportedModels) return { models: existing.models, updatedAt: existing.updatedAt };
+      const models = await queryHandle.supportedModels();
+      if (Array.isArray(models) && models.length > 0) {
+        const next = setClaudeModelsCache(models);
+        return { models: next.models, updatedAt: next.updatedAt };
+      }
+      return { models: existing.models, updatedAt: existing.updatedAt };
+    } finally {
+      channel.close();
+      if (queryHandle) {
+        try { queryHandle.close(); } catch { /* The subprocess may already be closed. */ }
       }
     }
-
-    return { models: existing.models, updatedAt: existing.updatedAt, error: lastError || "Failed to load Claude models" };
   })().catch((err) => {
     const message = reportError("MODELS_CACHE_REVALIDATE_ERR", err, { engine: "claude" });
     const existing = getClaudeModelsCache();
@@ -619,11 +576,12 @@ async function startSession(options: StartOptions, getMainWindow: () => BrowserW
     if (options.resume && !options.source) throw new Error("A saved source is required to resume a session");
     if (options.source) runtimeLease = await getSessionRepository().bindRuntime(options.source, "claude", sessionId, () => stopForDeletion(sessionId));
     else if (options.memoryContext?.projectId) runtimeLease = await getSessionRepository().bindProjectRuntime(options.memoryContext.projectId, sessionId, () => stopForDeletion(sessionId));
+    bindSessionTokenUsage(sessionId, options.source?.runtimeSessionId);
     const query = await getSDK();
     runtimeLease?.assertActive();
     if (sessions.has(sessionId)) throw new Error("Claude session is already running");
 
-    const channel = new AsyncChannel<unknown>();
+    const channel = new AsyncChannel<SDKUserMessage>();
     const session: SessionEntry = {
       channel,
       queryHandle: null,
@@ -634,14 +592,17 @@ async function startSession(options: StartOptions, getMainWindow: () => BrowserW
     };
     ownedSession = session;
     sessions.set(sessionId, session);
-    if (options.memoryContext?.projectId) registerMemorySession(sessionId, options.memoryContext.projectId, "claude");
+    const memoryProjectId = options.source?.projectId ?? options.memoryContext?.projectId;
+      if (memoryProjectId) await registerMemorySession(sessionId, memoryProjectId, "claude");
 
     const canUseTool = (toolName: string, input: unknown, context: { toolUseID: string; suggestions: unknown; decisionReason: string }) => {
       return new Promise<PermissionResult>((resolve) => {
         try { assertClaudeSessionActive(sessionId, session); }
         catch { resolve({ behavior: "deny", message: "Session stopped" }); return; }
+        if (isMemoryTool(toolName)) { resolve({ behavior: "allow" }); return; }
         const requestId = crypto.randomUUID();
         session.pendingPermissions.set(requestId, { resolve });
+        taskRuntimeEvents.wait(sessionId, "claude", requestId, toolName === "AskUserQuestion" ? "waiting_user" : "waiting_permission");
         log("PERMISSION_REQUEST", {
           session: sessionId.slice(0, 8),
           tool: toolName,
@@ -702,7 +663,9 @@ async function startSession(options: StartOptions, getMainWindow: () => BrowserW
       queryOptions.effort = options.effort;
     }
 
-    const mcpServers = withHindsightMcpServers(withComputerUseMcpServer(options.mcpServers), sessionId);
+    await registerProjectAppAgentSession(sessionId, options.source?.projectId ?? options.memoryContext?.projectId, options.cwd || process.cwd());
+    assertClaudeSessionActive(sessionId, session);
+    const mcpServers = withProjectAppMcpServer(withMemoryMcpServers(withComputerUseMcpServer(options.mcpServers), sessionId), sessionId);
     if (mcpServers.length) {
       queryOptions.mcpServers = await buildSdkMcpConfig(mcpServers, mcpConfigOptions);
     }
@@ -749,7 +712,7 @@ async function startSession(options: StartOptions, getMainWindow: () => BrowserW
 export function register(getMainWindow: () => BrowserWindow | null): void {
   ipcMain.handle("claude:start", (_event, options: StartOptions = {}) => startSession(options, getMainWindow));
 
-  ipcMain.handle("claude:send", async (_event, { sessionId, message }: { sessionId: string; message: { message: { content: unknown } } }) => {
+  ipcMain.handle("claude:send", async (_event, { sessionId, message }: { sessionId: string; message: { message: Pick<SDKUserMessage["message"], "content"> } }) => {
     const session = sessions.get(sessionId);
     if (!session) {
       log("SEND", `ERROR: session ${sessionId?.slice(0, 8)} not found`);
@@ -764,7 +727,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
     const memory = await beforeMemorySend(sessionId, originalText);
     try { assertClaudeSessionActive(sessionId, session); }
     catch (error) { return { error: reportError("SEND_STOPPED", error, { engine: "claude", sessionId }) }; }
-    const content = memory.text === originalText || !originalText
+    const content: SDKUserMessage["message"]["content"] = memory.text === originalText || !originalText
       ? originalContent
       : Array.isArray(originalContent)
         ? [{ type: "text", text: memory.text.slice(0, memory.text.length - originalText.length) }, ...originalContent]
@@ -776,7 +739,9 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
       parent_tool_use_id: null,
       session_id: sessionId,
     });
+    recordMemoryDispatch(sessionId,memory.turnId,"queued");
     beginUsageTurn(sessionId);
+    taskRuntimeEvents.publish(sessionId, "claude", "running");
     return { ok: true };
   });
 
@@ -823,6 +788,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
     }
 
     session.pendingPermissions.delete(requestId);
+    taskRuntimeEvents.resolve(sessionId, requestId);
 
     if (behavior === "allow") {
       pending.resolve({ behavior: "allow", updatedInput: toolInput, updatedPermissions });
@@ -911,7 +877,8 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
     "claude:stop",
     (_event, payload: string | { sessionId: string; reason?: string }) => {
       const { sessionId, reason } = parseStopRequest(payload);
-      stopUsageSession(sessionId);
+      revokeProjectAppAgentSession(sessionId);
+      stopUsageSession(sessionId);      taskRuntimeEvents.stop(sessionId);
       const session = sessions.get(sessionId);
       if (session) {
         // Mark as requested stop so teardown errors are suppressed
@@ -931,6 +898,8 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
   );
 
   ipcMain.handle("claude:interrupt", async (_event, sessionId: string) => {
+    cancelMemoryTurn(sessionId);
+    cancelProjectAppAgentPermissions(sessionId);
     const session = sessions.get(sessionId);
     if (!session) {
       log("INTERRUPT", `ERROR: session ${sessionId?.slice(0, 8)} not found`);
@@ -953,6 +922,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
 
     try {
       await session.queryHandle!.interrupt();
+      taskRuntimeEvents.stop(sessionId);
       log("INTERRUPT", `session=${sessionId.slice(0, 8)} acknowledged`);
     } catch (err) {
       const errMsg = reportError("INTERRUPT_ERR", err, { engine: "claude", sessionId });
@@ -1071,6 +1041,14 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
     return getClaudeBinaryStatus();
   });
 
+  ipcMain.handle("claude:scan-binaries", async () => {
+    try {
+      return await scanClaudeBinaries();
+    } catch (error) {
+      return { candidates: [], selectedPath: null, error: reportError("CLAUDE_BINARY_SCAN_ERR", error, { engine: "claude" }) };
+    }
+  });
+
   ipcMain.handle("claude:mcp-reconnect", async (_event, { sessionId, serverName }: { sessionId: string; serverName: string }) => {
     const session = sessions.get(sessionId);
     if (!session?.queryHandle) return { error: "No active session" };
@@ -1113,25 +1091,21 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
     model?: string;
     memoryContext?: { projectId: string };
   }) => {
-    if (memoryContext?.projectId) registerMemorySession(sessionId, memoryContext.projectId, "claude");
+    const current = sessions.get(sessionId);
+    if (memoryContext && current?.startOptions) current.startOptions.memoryContext = memoryContext;
     return restartSession(sessionId, getMainWindow, mcpServers, cwd, effort, model);
   });
 }
 
 /** Stop all Claude sessions (called on app quit). Idempotent. */
-export function stopAll(): void {
-  for (const [sessionId, session] of sessions) {
-    stopUsageSession(sessionId);
+export async function stopAll(): Promise<void> {
+  const stopping: Promise<void>[] = [];
+  for (const sessionId of sessions.keys()) {
     log("CLEANUP", `Closing Claude session ${sessionId.slice(0, 8)}`);
-    session.stopping = true;
-    session.stopReason = "app-quit";
-    for (const [, pending] of session.pendingPermissions) {
-      pending.resolve({ behavior: "deny", message: "App closing" });
-    }
-    session.pendingPermissions.clear();
-    session.channel.close();
-    session.queryHandle?.close();
-    unregisterMemorySession(sessionId);
+    stopping.push(stopSession(sessionId, "app-quit"));
   }
+  const results = await Promise.allSettled(stopping);
+  for (const result of results) if (result.status === "rejected") reportError("CLAUDE_STOP_ERR", result.reason);
+  for (const sessionId of sessions.keys()) { unregisterMemorySession(sessionId); revokeProjectAppAgentSession(sessionId); }
   sessions.clear();
 }

@@ -1,10 +1,22 @@
 import "./lib/app-profile";
+import { invalidateMemorySessions } from "./lib/memory/service";
+import * as sessionHandoffIpc from "./ipc/session-handoff";
 import { execSync } from "child_process";
-import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, session, shell, systemPreferences, Tray, webContents } from "electron";
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from "electron";
 import path from "path";
 import http from "http";
 import contextMenu from "electron-context-menu";
 import { getBootstrapMinWindowWidth } from "../../src/lib/layout/constants";
+import { fitWindowToWorkArea } from "./lib/window-bounds";
+import { isAllowedPreviewUrl } from "./lib/browser-safety";
+import { flushRendererSessions } from "./lib/renderer-flush";
+import { prepareManagedQuit } from "./lib/app-quit";
+import * as projectAppsIpc from "./ipc/project-apps";
+import * as councilsIpc from "./ipc/councils";
+import { getCouncilService } from "./lib/councils";
+import * as tasksIpc from "./ipc/tasks";
+import { getProjectAppsService } from "./lib/project-apps";
+import { shutdownProjectAppAgentBridge } from "./lib/project-apps/agent-bridge";
 
 // Packaged .app bundles launched from Finder get a minimal PATH (/usr/bin:/bin).
 // Inherit the user's shell PATH so child processes (SDK's `node`, git, etc.) resolve.
@@ -34,9 +46,10 @@ import { terminals } from "./ipc/terminal";
 import * as spacesIpc from "./ipc/spaces";
 import * as projectsIpc from "./ipc/projects";
 import * as sessionsIpc from "./ipc/sessions";
+import * as runtimeHistoryIpc from "./ipc/runtime-history";
 import * as sessionOperationsIpc from "./ipc/session-operations";
 import * as historyIpc from "./ipc/history";
-import { configureSessionStopper } from "./lib/session-service";
+import { configureSessionStopper, configureProjectAppCleanup } from "./lib/session-service";
 import { GlobalShortcuts } from "./lib/global-shortcuts";
 import { QuickCapture } from "./lib/quick-capture";
 import * as quickCaptureIpc from "./ipc/quick-capture";
@@ -46,6 +59,7 @@ import * as ccImportIpc from "./ipc/cc-import";
 import * as filesIpc from "./ipc/files";
 import * as claudeSessionsIpc from "./ipc/claude-sessions";
 import * as titleGenIpc from "./ipc/title-gen";
+import * as composerPredictionIpc from "./ipc/composer-prediction";
 import * as collaborationIpc from "./ipc/collaboration";
 import * as terminalIpc from "./ipc/terminal";
 import * as gitIpc from "./ipc/git";
@@ -53,6 +67,7 @@ import * as agentRegistryIpc from "./ipc/agent-registry";
 import * as acpSessionsIpc from "./ipc/acp-sessions";
 import * as codexSessionsIpc from "./ipc/codex-sessions";
 import { registerCodexFingerprintIpc } from "./ipc/codex-fingerprint";
+import { registerCodexModelTestIpc } from "./ipc/codex-model-test";
 import * as mcpIpc from "./ipc/mcp";
 import * as settingsIpc from "./ipc/settings";
 import * as memoryIpc from "./ipc/memory";
@@ -69,12 +84,36 @@ app.commandLine.appendSwitch("enable-zero-copy"); // avoid CPU→GPU memory copi
 app.commandLine.appendSwitch("enable-features", [app.commandLine.getSwitchValue("enable-features"), "CanvasOopRasterization", ...(process.platform === "linux" ? ["GlobalShortcutsPortal"] : [])].filter(Boolean).join(","));
 
 // --- Liquid Glass command-line switches ---
-if (glassEnabled) {
+const remoteGlassDebugging = glassEnabled && !app.isPackaged;
+if (remoteGlassDebugging) {
+  app.commandLine.appendSwitch("remote-debugging-address", "127.0.0.1");
   app.commandLine.appendSwitch("remote-debugging-port", "9222");
-  app.commandLine.appendSwitch("remote-allow-origins", "*");
 }
 
 let mainWindow: BrowserWindow | null = null;
+let preferredMinimumWidth = getBootstrapMinWindowWidth(process.platform);
+let fittingWindow = false;
+
+function fitMainWindowToDisplay(): void {
+  const window = mainWindow;
+  if (!window || window.isDestroyed() || fittingWindow) return;
+  const bounds = window.getBounds();
+  const workArea = screen.getDisplayMatching(bounds).workArea;
+  const fitted = fitWindowToWorkArea(bounds, workArea, { width: preferredMinimumWidth, height: 600 });
+  fittingWindow = true;
+  try {
+    const [minWidth, minHeight] = window.getMinimumSize();
+    if (minWidth !== fitted.minimumWidth || minHeight !== fitted.minimumHeight) {
+      window.setMinimumSize(fitted.minimumWidth, fitted.minimumHeight);
+    }
+    // Preserve native maximize/fullscreen behavior, while keeping restored windows reachable.
+    if (!window.isMaximized() && !window.isFullScreen()
+      && (bounds.x !== fitted.bounds.x || bounds.y !== fitted.bounds.y
+        || bounds.width !== fitted.bounds.width || bounds.height !== fitted.bounds.height)) {
+      window.setBounds(fitted.bounds);
+    }
+  } finally { fittingWindow = false; }
+}
 let quitting = false;
 let tray: Tray | null = null;
 const quickCapture = new QuickCapture((request) => safeSend(getMainWindow, "quick-capture:requested", request));
@@ -140,7 +179,43 @@ function updateRecoveryEntry(): void {
 
 app.on("second-instance", showMainWindow);
 app.on("activate", () => { if (app.isReady()) showMainWindow(); });
-app.on("before-quit", () => { quitting = true; });
+let managedQuitApproved = false;
+let preparingQuit = false;
+let forceQuitRequested = false;
+app.on("before-quit", (event) => {
+  if (managedQuitApproved) { quitting = true; return; }
+  event.preventDefault();
+  if (preparingQuit) return;
+  preparingQuit = true;
+  void prepareManagedQuit({
+    stop: async () => {
+      await getCouncilService().shutdown();
+      await getProjectAppsService().shutdown();
+      await Promise.all([claudeSessionsIpc.stopAll(), acpSessionsIpc.stopAll(), codexSessionsIpc.stopAll()]);
+      await flushRendererSessions(mainWindow);
+    },
+    onFailure: async (error) => {
+      reportError("PROJECT_APPS:QUIT", error);
+      const chinese = app.getLocale().startsWith("zh");
+      const response = await dialog.showMessageBox({
+        type: "error", title: "AstraDock",
+        message: chinese ? "应用停止或会话保存未完成，AstraDock 暂时保留运行。" : "Application cleanup or conversation saving did not finish. AstraDock is still running.",
+        detail: error instanceof Error ? error.message : String(error),
+        buttons: chinese ? ["重试", "取消退出", "强制退出"] : ["Retry", "Cancel quit", "Force quit"],
+        defaultId: 0, cancelId: 1, noLink: true,
+      });
+      forceQuitRequested = response.response === 2;
+      return response.response === 0 ? "retry" : forceQuitRequested ? "force" : "cancel";
+    },
+  }).then((approved) => {
+    if (!approved) { showMainWindow(); return; }
+    managedQuitApproved = true;
+    quitting = true;
+    if (forceQuitRequested) { app.exit(0); return; }
+    app.quit();
+  }).catch((error) => { reportError("PROJECT_APPS:QUIT", error); showMainWindow(); })
+    .finally(() => { preparingQuit = false; });
+});
 
 function isMainRendererPermissionRequest(webContents: Electron.WebContents | null): boolean {
   return !!webContents && webContents.id === mainWindow?.webContents.id;
@@ -190,14 +265,20 @@ async function loadRenderer(window: BrowserWindow): Promise<void> {
 }
 
 function createWindow(): void {
+  const workArea = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  preferredMinimumWidth = getBootstrapMinWindowWidth(process.platform);
+  const initial = fitWindowToWorkArea({
+    x: workArea.x + Math.max(0, Math.round((workArea.width - 1200) / 2)),
+    y: workArea.y + Math.max(0, Math.round((workArea.height - 800) / 2)),
+    width: 1200, height: 800,
+  }, workArea, { width: preferredMinimumWidth, height: 600 });
   const windowOptions: Electron.BrowserWindowConstructorOptions = {
     show: false,
-    width: 1200,
-    height: 800,
+    ...initial.bounds,
     // Matches the renderer's stricter island-layout minimum before first IPC sync,
     // including the extra Windows frame buffer.
-    minWidth: getBootstrapMinWindowWidth(process.platform),
-    minHeight: 600,
+    minWidth: initial.minimumWidth,
+    minHeight: initial.minimumHeight,
     // Packaged builds get the icon from the .app bundle / electron-builder config
     ...(!app.isPackaged && { icon: path.join(__dirname, "../../build/icon.png") }),
     webPreferences: {
@@ -233,11 +314,17 @@ function createWindow(): void {
     if (!quitting && shortcuts.enabled && shortcuts.keepAliveOnClose && (process.platform === "darwin" || tray)) {
       event.preventDefault();
       mainWindow?.hide();
+    } else if (!quitting) {
+      event.preventDefault();
+      app.quit();
     }
   });
   mainWindow.on("session-end", () => { quitting = true; });
   mainWindow.on("query-session-end", () => { quitting = true; });
   mainWindow.on("closed", () => { mainWindow = null; });
+  mainWindow.on("moved", fitMainWindowToDisplay);
+  mainWindow.on("unmaximize", fitMainWindowToDisplay);
+  mainWindow.on("leave-full-screen", fitMainWindowToDisplay);
   backgroundEffects.refresh();
 
   mainWindow.once("ready-to-show", () => {
@@ -258,13 +345,31 @@ function createWindow(): void {
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
+    if (isAllowedPreviewUrl(url) && url !== "about:blank") void shell.openExternal(url);
     return { action: "deny" };
   });
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (url === mainWindow?.webContents.getURL()) return;
     event.preventDefault();
-    void shell.openExternal(url);
+    if (isAllowedPreviewUrl(url) && url !== "about:blank") void shell.openExternal(url);
+  });
+
+  mainWindow.webContents.on("will-attach-webview", (event, preferences, params) => {
+    delete preferences.preload;
+    preferences.nodeIntegration = false;
+    preferences.nodeIntegrationInSubFrames = false;
+    preferences.contextIsolation = true;
+    preferences.sandbox = true;
+    preferences.webSecurity = true;
+    if (!isAllowedPreviewUrl(params.src)) event.preventDefault();
+  });
+  mainWindow.webContents.on("did-attach-webview", (_event, guest) => {
+    guest.setWindowOpenHandler(({ url }) => {
+      if (isAllowedPreviewUrl(url) && url !== "about:blank") void shell.openExternal(url);
+      return { action: "deny" };
+    });
+    guest.on("will-navigate", (event, url) => { if (!isAllowedPreviewUrl(url)) event.preventDefault(); });
+    guest.on("will-redirect", (event, url) => { if (!isAllowedPreviewUrl(url)) event.preventDefault(); });
   });
 
   mainWindow.webContents.on("did-finish-load", () => backgroundEffects.refresh());
@@ -351,14 +456,8 @@ ipcMain.handle("browser:set-color-scheme", async (_event, payload: { targetWebCo
 // panel appeared while at min size), so content never overflows off-screen.
 ipcMain.on("app:set-min-width", (_event, minWidth: number) => {
   if (mainWindow && Number.isFinite(minWidth) && minWidth >= 600) {
-    const clamped = Math.min(Math.round(minWidth), 4000);
-    const [, minH] = mainWindow.getMinimumSize();
-    mainWindow.setMinimumSize(clamped, minH);
-    // Grow the window if it's currently smaller than the new minimum
-    const [currentW, currentH] = mainWindow.getSize();
-    if (currentW < clamped) {
-      mainWindow.setSize(clamped, currentH);
-    }
+    preferredMinimumWidth = Math.min(Math.round(minWidth), 4000);
+    fitMainWindowToDisplay();
   }
 });
 
@@ -388,7 +487,16 @@ ipcMain.on("glass:set-theme", (_event, theme: string) => {
 // --- Register all IPC modules ---
 spacesIpc.register();
 projectsIpc.register(getMainWindow);
+projectAppsIpc.register(getMainWindow);
+tasksIpc.register(getMainWindow);
+councilsIpc.register(getMainWindow);
+configureProjectAppCleanup(async (projectId) => {
+  await getCouncilService().removeProject(projectId);
+  await getProjectAppsService().removeProject(projectId);
+});
 sessionsIpc.register();
+runtimeHistoryIpc.register(getMainWindow);
+sessionHandoffIpc.register(getMainWindow);
 sessionOperationsIpc.register(getMainWindow);
 historyIpc.register(getMainWindow);
 configureSessionStopper(async (runtimeIds, meta) => {
@@ -403,6 +511,7 @@ ccImportIpc.register();
 filesIpc.register(getMainWindow);
 claudeSessionsIpc.register(getMainWindow);
 titleGenIpc.register();
+composerPredictionIpc.register();
 collaborationIpc.register();
 terminalIpc.register(getMainWindow);
 gitIpc.register();
@@ -410,6 +519,7 @@ agentRegistryIpc.register();
 acpSessionsIpc.register(getMainWindow);
 codexSessionsIpc.register(getMainWindow);
 registerCodexFingerprintIpc();
+registerCodexModelTestIpc();
 mcpIpc.register();
 settingsIpc.register(getMainWindow);
 settingsIpc.configureShortcutSettings((settings, persist) => globalInputShortcuts.apply(settings, persist));
@@ -420,7 +530,10 @@ usageIpc.register(getMainWindow);
 
 // Listen for analytics settings changes and reinitialize PostHog
 let lastAnalyticsEnabled: boolean | undefined;
+let memorySettingsSnapshot = JSON.stringify(getAppSettings().memory);
 onSettingsChanged((settings) => {
+  const memorySnapshot = JSON.stringify(settings.memory);
+  if (memorySnapshot !== memorySettingsSnapshot) { memorySettingsSnapshot = memorySnapshot; invalidateMemorySessions(); }
   if (app.isReady()) updateRecoveryEntry();
   if (process.platform === "darwin") {
     backgroundEffects.setMacEffect(normalizeMacBackgroundEffect(settings.macBackgroundEffect));
@@ -456,6 +569,8 @@ function openDevToolsWindow(): void {
     mainWindow?.webContents.openDevTools({ mode: "detach" });
     return;
   }
+
+  if (!remoteGlassDebugging) return;
 
   if (devToolsWindow && !devToolsWindow.isDestroyed()) {
     devToolsWindow.focus();
@@ -540,15 +655,9 @@ app.whenReady().then(() => {
   }
 
   createWindow();
-
-  // Restore an explicitly enabled memory daemon in the background. If its
-  // dependency is unavailable, the memory service remains fail-safe and the
-  // settings panel exposes the installation/retry action.
-  if (getAppSettings().memory.enabled) {
-    void import("./lib/memory/daemon").then(({ startMemoryDaemon }) => startMemoryDaemon()).catch((error) => {
-      reportError("MEMORY_DAEMON_STARTUP", error);
-    });
-  }
+  screen.on("display-metrics-changed", fitMainWindowToDisplay);
+  screen.on("display-removed", fitMainWindowToDisplay);
+  powerMonitor.on("resume", () => { void getProjectAppsService().recheckHealth().catch((error) => reportError("PROJECT_APPS:RESUME", error)); });
 
   // Initialize PostHog analytics (if enabled in settings) — fire-and-forget to avoid blocking startup
   initPostHog().catch((err) => {
@@ -598,9 +707,9 @@ app.on("will-quit", (event) => {
   globalInputShortcuts.dispose();
   tray?.destroy();
   tray = null;
-  claudeSessionsIpc.stopAll();
-  acpSessionsIpc.stopAll();
-  codexSessionsIpc.stopAll();
+  const engineShutdown = Promise.all([
+    claudeSessionsIpc.stopAll(), acpSessionsIpc.stopAll(), codexSessionsIpc.stopAll(),
+  ]).catch((err) => reportError("ENGINE_SHUTDOWN_ERR", err));
   for (const term of terminals.values()) term.pty.kill();
   terminals.clear();
   globalShortcut.unregisterAll();
@@ -608,16 +717,19 @@ app.on("will-quit", (event) => {
   // For normal quits, delay process exit until PostHog has flushed pending events.
   event.preventDefault();
 
-  const shutdownMemory = import("./lib/memory/daemon")
-    .then(({ stopMemoryDaemon }) => stopMemoryDaemon())
+  const shutdownMemory = import("./lib/memory/agent-bridge")
+    .then(({ shutdownMemoryBridge }) => shutdownMemoryBridge())
     .catch((err) => reportError("MEMORY_DAEMON", err, { context: "shutdown" }));
   Promise.all([
+    shutdownProjectAppAgentBridge().catch((err) => reportError("PROJECT_APPS:BRIDGE_SHUTDOWN", err)),
+    engineShutdown,
     shutdownPostHog().catch((err) => {
       // Log and continue exit even if analytics shutdown fails
       reportError("POSTHOG", err, { context: "shutdown" });
     }),
     shutdownMemory,
-    shutdownUsage().catch((err) => log("USAGE_SHUTDOWN_ERR", err)),
+    // Engine teardown may deliver final usage reports before its process exits.
+    engineShutdown.then(() => shutdownUsage()).catch((err) => reportError("USAGE_SHUTDOWN_ERR", err)),
     historyIpc.shutdownHistory().catch((err) => reportError("HISTORY:SHUTDOWN", err)),
   ]).finally(() => {
     app.exit(0);

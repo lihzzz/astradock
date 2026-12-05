@@ -1,4 +1,4 @@
-import { spawn } from "child_process";
+import { spawnExecutable } from "./command-launch";
 import { CodexRpcClient } from "./codex-rpc";
 import { getCodexBinaryPath } from "./codex-binary";
 import { log } from "./logger";
@@ -12,8 +12,9 @@ import type {
 import { listModelsWithConfigured } from "@shared/lib/codex-helpers";
 
 interface CodexUtilityPromptOptions {
-  timeoutMs?: number;
+  timeoutMs?: number | null;
   model?: string;
+  signal?: AbortSignal;
 }
 
 function pickModelId(
@@ -37,15 +38,31 @@ export async function codexUtilityPrompt(
   logLabel: string,
   options?: CodexUtilityPromptOptions,
 ): Promise<string> {
-  const timeoutMs = options?.timeoutMs ?? 60000;
+  const timeoutMs = options?.timeoutMs === undefined ? 60000 : options.timeoutMs;
   const startedAt = Date.now();
 
   let rpc: CodexRpcClient | null = null;
   let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  let cancelledByCaller = false;
+  let cancelCompletion: (() => void) | undefined;
+  const abortFromCaller = () => {
+    cancelledByCaller = true;
+    cancelCompletion?.();
+    try {
+      rpc?.destroy();
+    } catch {
+      // ignore cleanup errors
+    }
+  };
+
+  if (options?.signal?.aborted) abortFromCaller();
+  else options?.signal?.addEventListener("abort", abortFromCaller, { once: true });
 
   try {
+    if (cancelledByCaller) throw new Error("Codex utility prompt cancelled");
     const codexPath = await getCodexBinaryPath();
-    const proc = spawn(codexPath, ["app-server"], {
+    if (cancelledByCaller) throw new Error("Codex utility prompt cancelled");
+    const proc = spawnExecutable(codexPath, ["app-server"], {
       stdio: ["pipe", "pipe", "pipe"],
       cwd,
       env: {
@@ -82,12 +99,29 @@ export async function codexUtilityPrompt(
       };
     });
 
+    // Attach immediately: cancellation can occur during initialization, before awaiting completion.
+    void completionPromise.catch(() => {});
+    cancelCompletion = () => fail?.(new Error("Codex utility prompt cancelled"));
+
+    rpc.onExit = (code, signal) => fail?.(new Error(`Codex utility process exited (code=${code}, signal=${signal})`));
+
     rpc.onStderr = (text) => {
       log(`${logLabel}_STDERR`, text);
     };
 
     rpc.onNotification = (msg) => {
       if (!settle || !fail) return;
+
+      if (msg.method === "item/started" || msg.method === "item/completed") {
+        const params = msg.params as { item?: { type?: string } };
+        const itemType = params.item?.type;
+        // Codex emits userMessage items for the submitted prompt; they are not tool calls.
+        if (itemType && !["userMessage", "agentMessage", "reasoning", "plan"].includes(itemType)) {
+          fail(new Error(`Codex prediction refused tool item: ${itemType}`));
+          rpc?.destroy();
+          return;
+        }
+      }
 
       if (msg.method === "turn/started") {
         const params = msg.params as { turn?: { id?: string } };
@@ -140,8 +174,13 @@ export async function codexUtilityPrompt(
         settle(text);
       }
     };
+    rpc.onServerRequest = (msg) => {
+      // A prediction request is never allowed to ask for approval or user input.
+      rpc?.respondToServerError(msg.id, -32001, "Prediction utility sessions cannot execute tools or request input");
+      fail?.(new Error(`Codex utility requested unsupported input: ${msg.method}`));
+    };
 
-    timeoutHandle = setTimeout(() => {
+    if (timeoutMs !== null) timeoutHandle = setTimeout(() => {
       if (!fail) return;
       fail(new Error(`Codex utility prompt timed out after ${timeoutMs}ms`));
       try {
@@ -167,6 +206,9 @@ export async function codexUtilityPrompt(
 
     const threadParams: Record<string, unknown> = {
       cwd,
+      ephemeral: true,
+      approvalPolicy: "never",
+      sandbox: "read-only",
       experimentalRawEvents: false,
       persistExtendedHistory: false,
     };
@@ -194,10 +236,12 @@ export async function codexUtilityPrompt(
     log("CODEX_UTILITY", `${logLabel} completed elapsed_ms=${elapsed} output_len=${output.length}`);
     return output;
   } catch (err) {
+    if (cancelledByCaller) throw new Error("Codex utility prompt cancelled");
     const message = reportError("CODEX_UTILITY_ERR", err, { logLabel });
     throw new Error(message);
   } finally {
     if (timeoutHandle) clearTimeout(timeoutHandle);
+    options?.signal?.removeEventListener("abort", abortFromCaller);
     if (rpc) {
       try {
         rpc.destroy();

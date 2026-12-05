@@ -1,3 +1,4 @@
+import { observeMemoryEvent, recordMemoryDispatch } from "../lib/memory/runtime";
 /**
  * Codex app-server IPC handler.
  *
@@ -7,12 +8,14 @@
  */
 
 import { app, BrowserWindow, ipcMain } from "electron";
-import { spawn } from "child_process";
+import { spawnExecutable } from "../lib/command-launch";
 import crypto from "crypto";
 import { log } from "../lib/logger";
 import { safeSend } from "../lib/safe-send";
 import { CodexRpcClient } from "../lib/codex-rpc";
-import { getCodexBinaryPath, getCodexBinaryStatus, getCodexHome, getCodexVersion } from "../lib/codex-binary";
+import { getCodexShellInstructionOverrides } from "../lib/codex-shell-instructions";
+import { CodexSubagentTracker, codexNotificationThreadId, isCodexSubagentItem } from "@shared/lib/codex-subagents";
+import { getCodexBinaryPath, getCodexBinaryStatus, getCodexHome, getCodexVersion, scanCodexBinaries } from "../lib/codex-binary";
 import { getAppSetting } from "../lib/app-settings";
 import { reportError } from "../lib/error-utils";
 import { captureEvent } from "../lib/posthog";
@@ -22,8 +25,12 @@ import {
   getComputerUseRuntimeStatus,
   getCodexMcpServerOverrides,
 } from "../lib/computer-use-runtime";
-import { getHindsightCodexMcpOverrides, registerMemorySession, unregisterMemorySession, beforeMemorySend, observeCodexNotification, completeMemoryTurn } from "../lib/memory/service";
+import { memoryMcpDefinition, registerMemorySession, unregisterMemorySession, cancelMemoryTurn, beforeMemorySend } from "../lib/memory/service";
+import { cancelProjectAppAgentPermissions, registerProjectAppAgentSession, revokeProjectAppAgentSession, getProjectAppMcpServer } from "../lib/project-apps/agent-bridge";
 import { beginUsageTurn, endUsageTurn, stopUsageSession } from "../lib/usage";
+import { bindSessionTokenUsage, createCodexTokenObserver } from "../lib/token-usage";
+import { observeCodexTaskEvent } from "../lib/tasks/engine-events";
+import { taskRuntimeEvents } from "../lib/tasks/runtime-events";
 import { getSessionRepository } from "../lib/session-service";
 import type { SessionRuntimeLease } from "../lib/session-repository";
 import type { SessionResumeSource } from "@shared/types/productivity";
@@ -59,6 +66,7 @@ interface CodexSession {
   eventCounter: number;
   cwd: string;
   model?: string;
+  fingerprintSettings: { model: string; effort: string | null; provider: string } | null;
   /** Approval policy for the session — passed to turn/start and lazy thread/start */
   approvalPolicy?: string;
   /** Sandbox policy for the session — passed to lazy thread/start */
@@ -74,7 +82,7 @@ export type CodexGoalResult =
   | { supported: true; goal: CodexThreadGoal | null; error?: string }
   | { supported: false; goal: null; reason: "method-not-found"; error?: string };
 
-import { SUPPORTED_SERVER_REQUESTS, isSupportedServerRequestMethod, listModelsWithConfigured, pickModelId } from "@shared/lib/codex-helpers";
+import { isSupportedServerRequestMethod, listModelsWithConfigured, pickModelId } from "@shared/lib/codex-helpers";
 
 const codexSessions = new Map<string, CodexSession>();
 
@@ -84,17 +92,25 @@ function assertCodexSessionActive(session: CodexSession): void {
 }
 
 export async function stopForDeletion(sessionId: string): Promise<void> {
-  stopUsageSession(sessionId);
+  revokeProjectAppAgentSession(sessionId);
+  stopUsageSession(sessionId);  taskRuntimeEvents.stop(sessionId);
   const session = codexSessions.get(sessionId);
   if (!session) return;
   await session.rpc.destroyAndWait();
   codexSessions.delete(sessionId);
-  unregisterMemorySession(sessionId);
+  unregisterMemorySession(sessionId); revokeProjectAppAgentSession(sessionId);
 }
 
 /** Expose the currently selected model for utility prompts (title/commit generation). */
 export function getCodexSessionModel(internalId: string): string | undefined {
   return codexSessions.get(internalId)?.model;
+}
+
+/** Read-only hints for a private fingerprint fork; never sends a turn to the user's session. */
+export function getCodexFingerprintTarget(internalId: string) {
+  const session = codexSessions.get(internalId);
+  if (!session?.threadId || !session.fingerprintSettings) return null;
+  return { threadId: session.threadId, cwd: session.cwd, ...session.fingerprintSettings };
 }
 
 /** Check the target project's account configuration before dispatching clipboard text. */
@@ -134,7 +150,10 @@ function getCodexAppServerArgs(sessionId?: string): string[] {
     // runtime without mutating the user's ~/.codex/config.toml.
     args.push(...getCodexMcpServerOverrides(computerUse));
   }
-  if (sessionId) args.push(...getHindsightCodexMcpOverrides(sessionId));
+  const memory = sessionId ? memoryMcpDefinition(sessionId) : null;
+  if (memory) args.push(...getCodexMcpServerOverrides(memory));
+  const apps = sessionId ? getProjectAppMcpServer(sessionId) : null;
+  if (apps) args.push(...getCodexMcpServerOverrides(apps));
   return args;
 }
 
@@ -147,7 +166,7 @@ function getCodexAppServerEnv(): NodeJS.ProcessEnv {
 }
 
 function spawnCodexAppServer(codexPath: string, cwd: string, sessionId?: string) {
-  return spawn(codexPath, getCodexAppServerArgs(sessionId), {
+  return spawnExecutable(codexPath, getCodexAppServerArgs(sessionId), {
     stdio: ["pipe", "pipe", "pipe"],
     cwd,
     env: getCodexAppServerEnv(),
@@ -194,7 +213,7 @@ async function getComputerUseStatus(): Promise<CodexComputerUseStatus> {
 
     const rpc = new CodexRpcClient(proc);
     try {
-      const initResult = await rpc.request<CodexInitializeResponse>("initialize", {
+      await rpc.request<CodexInitializeResponse>("initialize", {
         clientInfo: getAppServerClientInfo(),
         capabilities: { experimentalApi: true },
       });
@@ -219,7 +238,7 @@ async function getComputerUseStatus(): Promise<CodexComputerUseStatus> {
         ready: enabled && featureEnabled && runtime.ready && mcpConnected && cuaTools.length > 0,
         codexPath,
         codexVersion,
-        codexHome: initResult.codexHome,
+        codexHome: getCodexHome(),
       };
     } finally {
       rpc.destroy();
@@ -325,8 +344,12 @@ async function ensureCodexThread(session: CodexSession): Promise<string> {
     if (session.model) threadParams.model = session.model;
     if (session.approvalPolicy) threadParams.approvalPolicy = session.approvalPolicy;
     if (session.sandbox) threadParams.sandbox = session.sandbox;
+    Object.assign(threadParams, await getCodexShellInstructionOverrides(session.rpc, session.cwd));
+    assertCodexSessionActive(session);
     const threadResult = await session.rpc.request<CodexThreadStartResponse>("thread/start", threadParams);
+    assertCodexSessionActive(session);
     session.threadId = threadResult.thread.id;
+    session.fingerprintSettings = { model: threadResult.model, effort: threadResult.reasoningEffort, provider: threadResult.modelProvider };
     log("codex", ` Thread lazily started: session=${shortId(session.internalId, 12)} thread=${shortId(session.threadId, 12)}`);
     return session.threadId;
   })();
@@ -407,7 +430,17 @@ function setupCodexHandlers(
   session: CodexSession,
   internalId: string,
   getMainWindow: () => BrowserWindow | null,
+  resumed: boolean,
 ): void {
+  bindSessionTokenUsage(internalId);
+  const tokenObserver = createCodexTokenObserver(resumed, internalId, (threadId, turnId, running) => {
+    // Child notifications are filtered from the root transcript below, but their
+    // lifetimes still belong to this session's wall-clock union.
+    const key = JSON.stringify(["child", threadId, turnId]);
+    if (running) beginUsageTurn(internalId, key);
+    else endUsageTurn(internalId, key);
+  });
+  const subagents = new CodexSubagentTracker(() => session.threadId);
   rpc.onStderr = (text) => {
     log("codex", `[stderr:${internalId.slice(0, 8)}] ${text.slice(0, 500)}`);
   };
@@ -452,6 +485,27 @@ function setupCodexHandlers(
       }
     }
 
+    // Normalize evolving collaboration schemas before the legacy typed adapter.
+    // This also caches metadata arriving before spawn completion or while hidden.
+    const agentUpdate = subagents.observe(msg.method, msg.params);
+    if (agentUpdate) {
+      safeSend(getMainWindow, "codex:event", {
+        _sessionId: internalId,
+        method: "codex:subagent",
+        params: agentUpdate,
+      });
+    }
+    // Accounting observes owned child notifications before transcript filtering.
+    tokenObserver.observe(notification.method, notification.params, session.threadId);
+    const eventThreadId = codexNotificationThreadId(msg.method, msg.params);
+    // Child turns must never finish the root turn, change its interruption target,
+    // overwrite its context usage, or merge their text into the root transcript.
+    if (session.threadId && eventThreadId && eventThreadId !== session.threadId) return;
+    if (isCodexSubagentItem(msg.method, msg.params)) return;
+
+    observeCodexTaskEvent(internalId, notification.method, notification.params);
+    observeMemoryEvent(internalId,"codex",notification);
+
     // Track active turn from turn events
     if (notification.method === "turn/started") {
       beginUsageTurn(internalId, notification.params.turn.id);
@@ -459,12 +513,9 @@ function setupCodexHandlers(
     } else if (notification.method === "turn/completed") {
       endUsageTurn(internalId, notification.params.turn.id);
       session.activeTurnId = null;
-      void completeMemoryTurn(internalId);
     } else if (notification.method === "error" && !notification.params.willRetry) {
       endUsageTurn(internalId, notification.params.turnId);
     }
-
-    observeCodexNotification(internalId, notification.method, notification.params as Record<string, unknown>);
 
     safeSend(getMainWindow, "codex:event", {
       _sessionId: internalId,
@@ -479,6 +530,7 @@ function setupCodexHandlers(
       `[srvreq:${internalId.slice(0, 8)}] ${msg.method} id=${msg.id}`,
     );
     if (isSupportedServerRequestMethod(msg.method)) {
+      taskRuntimeEvents.wait(internalId, "codex", String(msg.id), msg.method.includes("requestUserInput") ? "waiting_user" : "waiting_permission");
       safeSend(getMainWindow, "codex:approval_request", {
         _sessionId: internalId,
         rpcId: msg.id,
@@ -493,10 +545,10 @@ function setupCodexHandlers(
   };
 
   rpc.onExit = (code, signal) => {
-    stopUsageSession(internalId);
+    stopUsageSession(internalId);    taskRuntimeEvents.stop(internalId);
     log("codex", ` Process exited: code=${code} signal=${signal} session=${internalId}`);
     codexSessions.delete(internalId);
-    unregisterMemorySession(internalId);
+    unregisterMemorySession(internalId); revokeProjectAppAgentSession(internalId);
     safeSend(getMainWindow, "codex:exit", {
       _sessionId: internalId,
       code,
@@ -537,7 +589,10 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
         runtimeLease?.assertActive();
         log("codex",` Starting app-server: ${codexPath} (session=${internalId})`);
 
-        if (options.memoryContext?.projectId) registerMemorySession(internalId, options.memoryContext.projectId, "codex");
+        const memoryProjectId = options.memoryContext?.projectId;
+      if (memoryProjectId) await registerMemorySession(internalId, memoryProjectId, "codex");
+        await registerProjectAppAgentSession(internalId, options.memoryContext?.projectId, options.cwd);
+        runtimeLease?.assertActive();
         const proc = spawnCodexAppServer(codexPath, options.cwd, internalId);
         if (runtimeLease) proc.once("exit", runtimeLease.release);
 
@@ -555,6 +610,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
           eventCounter: 0,
           cwd: options.cwd,
           model: undefined,
+          fingerprintSettings: null,
           approvalPolicy: options.approvalPolicy,
           sandbox: options.sandbox,
           goalSupport: "unknown",
@@ -564,7 +620,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
           runtimeLease,
         };
         codexSessions.set(internalId, session);
-        setupCodexHandlers(rpc, session, internalId, getMainWindow);
+        setupCodexHandlers(rpc, session, internalId, getMainWindow, false);
 
         // ── Initialize handshake ──
         const initResult = await rpc.request<CodexInitializeResponse>("initialize", {
@@ -625,9 +681,12 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
         if (options.personality) threadParams.personality = options.personality;
         // collaborationMode is set per-turn via turn/start, not on thread/start
 
+        Object.assign(threadParams, await getCodexShellInstructionOverrides(rpc, options.cwd));
+        assertCodexSessionActive(session);
         const threadResult = await rpc.request<CodexThreadStartResponse>("thread/start", threadParams);
         assertCodexSessionActive(session);
         session.threadId = threadResult.thread.id;
+        session.fingerprintSettings = { model: threadResult.model, effort: threadResult.reasoningEffort, provider: threadResult.modelProvider };
         log("codex",` Thread started: ${session.threadId}`);
 
         void captureEvent("session_created", { engine: "codex", model: selectedModel });
@@ -645,7 +704,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
         const errMsg = reportError("CODEX_START_ERR", err, { engine: "codex", sessionId: internalId });
         try { await stopForDeletion(internalId); }
         catch (stopError) { reportError("CODEX_START_STOP_ERR", stopError, { engine: "codex", sessionId: internalId }); }
-        if (!codexSessions.has(internalId)) { runtimeLease?.release(); unregisterMemorySession(internalId); }
+        if (!codexSessions.has(internalId)) { runtimeLease?.release(); unregisterMemorySession(internalId); revokeProjectAppAgentSession(internalId); }
         return { error: errMsg };
       }
     },
@@ -705,6 +764,14 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
 
         const result = await session.rpc.request<CodexTurnStartResponse>("turn/start", turnParams);
         session.activeTurnId = result.turn.id;
+        recordMemoryDispatch(data.sessionId,memory.turnId,"accepted",result.turn.id);
+        if (session.fingerprintSettings) {
+          session.fingerprintSettings = {
+            ...session.fingerprintSettings,
+            model: data.collaborationMode?.settings.model ?? session.model ?? session.fingerprintSettings.model,
+            effort: data.collaborationMode ? data.collaborationMode.settings.reasoning_effort : data.effort ?? session.fingerprintSettings.effort,
+          };
+        }
         log(
           "codex",
           ` Send accepted: session=${shortId(data.sessionId, 12)} turn=${shortId(result.turn.id, 12)}`,
@@ -712,6 +779,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
         return { turnId: result.turn.id };
       } catch (err) {
         const errMsg = reportError("CODEX_SEND_ERR", err, { engine: "codex", sessionId: data.sessionId });
+        if (codexSessions.has(data.sessionId)) taskRuntimeEvents.publish(data.sessionId, "codex", "failed", errMsg);
         return { error: errMsg };
       }
     },
@@ -725,6 +793,8 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
 
   // ─── codex:interrupt ───
   ipcMain.handle("codex:interrupt", async (_, sessionId: string) => {
+    cancelMemoryTurn(sessionId);
+    cancelProjectAppAgentPermissions(sessionId);
     const session = codexSessions.get(sessionId);
     if (!session?.threadId || !session.activeTurnId) return { error: "No active turn" };
 
@@ -758,6 +828,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
         const result: Record<string, unknown> = { decision: data.decision };
         if (data.acceptSettings) result.acceptSettings = data.acceptSettings;
         session.rpc.respondToServer(data.rpcId, result);
+        taskRuntimeEvents.resolve(data.sessionId, String(data.rpcId));
         return { ok: true };
       } catch (err) {
         return {
@@ -786,6 +857,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
       if (!session) return { error: "Session not found" };
       try {
         session.rpc.respondToServer(data.rpcId, { answers: data.answers });
+        taskRuntimeEvents.resolve(data.sessionId, String(data.rpcId));
         return { ok: true };
       } catch (err) {
         return {
@@ -815,6 +887,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
       if (!session) return { error: "Session not found" };
       try {
         session.rpc.respondToServerError(data.rpcId, data.code, data.message);
+        taskRuntimeEvents.resolve(data.sessionId, String(data.rpcId));
         return { ok: true };
       } catch (err) {
         return {
@@ -1041,11 +1114,14 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
 
       try {
         runtimeLease = await getSessionRepository().bindRuntime(data.source, "codex", internalId, () => stopForDeletion(internalId));
+        bindSessionTokenUsage(internalId, data.source.runtimeSessionId);
         const codexPath = await getCodexBinaryPath();
         runtimeLease.assertActive();
         log("codex",` Resuming thread ${data.threadId} in new process (session=${internalId})`);
 
-        if (data.memoryContext?.projectId) registerMemorySession(internalId, data.memoryContext.projectId, "codex");
+        await registerMemorySession(internalId, data.source.projectId, "codex");
+        await registerProjectAppAgentSession(internalId, data.source.projectId, data.cwd);
+        runtimeLease.assertActive();
         const proc = spawnCodexAppServer(codexPath, data.cwd, internalId);
         proc.once("exit", runtimeLease.release);
         const rpc = new CodexRpcClient(proc);
@@ -1053,11 +1129,12 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
         const session: CodexSession = {
           rpc,
           internalId,
-          threadId: null,
+          threadId: data.threadId,
           activeTurnId: null,
           eventCounter: 0,
           cwd: data.cwd,
           model: data.model,
+          fingerprintSettings: null,
           approvalPolicy: data.approvalPolicy,
           sandbox: data.sandbox,
           goalSupport: "unknown",
@@ -1067,7 +1144,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
           runtimeLease,
         };
         codexSessions.set(internalId, session);
-        setupCodexHandlers(rpc, session, internalId, getMainWindow);
+        setupCodexHandlers(rpc, session, internalId, getMainWindow, true);
 
         // Initialize
         await rpc.request<CodexInitializeResponse>("initialize", {
@@ -1085,9 +1162,12 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
         if (data.approvalPolicy) threadParams.approvalPolicy = data.approvalPolicy;
         if (data.sandbox) threadParams.sandbox = data.sandbox;
 
+        Object.assign(threadParams, await getCodexShellInstructionOverrides(rpc, data.cwd));
+        assertCodexSessionActive(session);
         const threadResult = await rpc.request<CodexThreadResumeResponse>("thread/resume", threadParams);
         assertCodexSessionActive(session);
         session.threadId = threadResult.thread.id;
+        session.fingerprintSettings = { model: threadResult.model, effort: threadResult.reasoningEffort, provider: threadResult.modelProvider };
         log("codex",` Thread resumed: ${session.threadId}`);
         const goal = await refreshGoal(session, getMainWindow);
         assertCodexSessionActive(session);
@@ -1101,7 +1181,7 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
         catch (stopError) { reportError("CODEX_RESUME_STOP_ERR", stopError, { engine: "codex", sessionId: internalId }); }
         if (!codexSessions.has(internalId)) {
           runtimeLease?.release();
-          unregisterMemorySession(internalId);
+          unregisterMemorySession(internalId); revokeProjectAppAgentSession(internalId);
         }
         return { error: errMsg };
       }
@@ -1134,16 +1214,27 @@ export function register(getMainWindow: () => BrowserWindow | null): void {
     return getCodexBinaryStatus();
   });
 
+  ipcMain.handle("codex:scan-binaries", async () => {
+    try {
+      return await scanCodexBinaries();
+    } catch (error) {
+      return { candidates: [], selectedPath: null, error: reportError("CODEX_BINARY_SCAN_ERR", error, { engine: "codex" }) };
+    }
+  });
+
   // ─── codex:computer-use-status ───
   ipcMain.handle("codex:computer-use-status", async () => getComputerUseStatus());
 }
 
 /** Stop all Codex sessions (called on app quit). */
-export function stopAll(): void {
+export async function stopAll(): Promise<void> {
+  const stopping: Promise<void>[] = [];
   for (const [id, session] of codexSessions) {
-    stopUsageSession(id);
-    session.rpc.destroy();
+    stopUsageSession(id);    taskRuntimeEvents.stop(id);
+    stopping.push(session.rpc.destroyAndWait());
     codexSessions.delete(id);
-    unregisterMemorySession(id);
+    unregisterMemorySession(id); revokeProjectAppAgentSession(id);
   }
+  const results = await Promise.allSettled(stopping);
+  for (const result of results) if (result.status === "rejected") reportError("CODEX_STOP_ERR", result.reason);
 }

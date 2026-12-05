@@ -34,7 +34,7 @@ AstraDock（原 Harnss）是基于 Electron 与 React 的 AI 编程桌面工作�
 | 项目应用 | 从 Apps 管理项目启动命令、端口、运行状态、日志与浏览器预览，将应用上下文带入代理会话。 |
 | 历史检索 | 跨项目和 Space 搜索会话，按引擎、日期及归档状态过滤；查看活动热力图和时间线，跳回原始消息。可选本地语义与混合检索。 |
 | 快捷输入与整理 | 系统快捷键唤醒、语音输入、剪贴板分析；会话多选、批量归档、删除和 Markdown 导出，以及工具结果复制。 |
-| 扩展与记忆 | 按项目配置 MCP，浏览 ACP Agent Store 和本机 Skills；可选 Hindsight 长期记忆与 Cua Driver 桌面操作。 |
+| 扩展与记忆 | 按项目配置 MCP，浏览 ACP Agent Store 和本机 Skills；可选思源长期记忆与 Cua Driver 桌面操作。 |
 | 个性化与统计 | 中英文界面、主题预设、按时间切换主题、密度和动效设置、色觉辅助配色、环境音，以及本地消息与活跃时长统计。 |
 
 模型、权限选项、上下文压缩和子代理能力取决于所用引擎及其版本。Claude 与 Codex 支持计划模式；Codex 另有目标与 token 预算控制，以及模型指纹诊断入口。
@@ -118,15 +118,28 @@ MCP 服务器在项目右侧工具栏的 **MCP Servers** 面板管理。支持 `
 
 #### 长期记忆与桌面操作
 
-**设置 → 长期记忆（Long-term memory）** 提供本地 Hindsight 服务。配置模型提供商、模型、可选 Base URL 和 API key，测试连接并保存密钥；按界面提示准备 `uv`/`uvx` 及服务依赖后启用。默认端口为 `8888`，支持用户与项目记忆、召回注入、记忆浏览和维护。长期记忆与自动保留均默认关闭。服务运行在本机，提取和召回仍可能调用你配置的外部模型服务。
+**设置 → 长期记忆（Long-term memory）** 连接你已经启动的本机思源（默认 `http://127.0.0.1:6806`）。探测连接后确认工作空间路径、身份锚点文档，并为项目绑定只读范围与唯一写入文档。启用后当前 Agent 自动总结有依据的新结论并追加，不逐条确认，不使用额外提取模型。最终召回会重新读取正文；思源不可用时提示记忆暂时失效，不使用离线副本。个人读取和自动写入单独授权。写入结果未知时先核对、不重复提交。
 
 **设置 → 引擎 → Computer Use runtime** 可为新会话提供独立的 Cua Driver MCP 桌面工具。默认关闭，可使用随应用提供的原生运行时或指定外部 `cua-driver`。启用后查看运行状态并按系统提示授予必要权限；已有会话需重新启动以加载工具。
 
-Codex 模型指纹探测会发起三次短模型请求，与本地 ModelTrace 数据比较。它用于诊断，结果是统计参考，不能单独证明后端模型身份。
+Codex 模型指纹探测支持新会话和当前会话两种目标；当前会话通过临时分支继承模型、provider 和推理强度。默认发起三次短模型请求，超时样本最多补测一次，与本地 ModelTrace 数据比较。面板区分服务端模型名称和统计候选，未收录模型不作降级判断，失败探测保留上次有效结果。它用于诊断，不能单独证明后端模型身份。
 
 <a id="zh-dev"></a>
 
 ### 开发与打包
+
+#### 打包版本规则
+
+**每次打包前必须升级 `package.json` 的 `version`，新版本必须高于上一次打包版本，禁止复用旧版本号。** 本地验证包和正式发布包都适用，覆盖 `pnpm dist`、`pnpm dist:fast`、`pnpm dist:mac`、`pnpm dist:win`、`pnpm dist:linux` 以及直接调用 `electron-builder` 的打包流程。
+
+默认递增 patch；新增功能或不兼容变更按语义化版本递增 minor / major。以 Windows 打包为例：
+
+```bash
+pnpm version patch --no-git-tag-version
+pnpm dist:win
+```
+
+版本以 `package.json` 为准，不能仅修改 Git tag 或产物文件名。正式发布时，Git tag 与发布版本也必须一致。
 
 #### 常用命令
 
@@ -175,6 +188,8 @@ pnpm exec tsc --project electron/tsconfig.json --noEmit
 
 打包成功不等于类型检查通过；当前已知诊断和功能验收范围见[实施与验证记录](docs/productivity-enhancements/implementation-status.md)。
 
+运行时可靠性、长会话性能与多端复用见[多引擎运行时与性能优化](docs/runtime-optimization/README.md)。实现状态与验证边界见该目录记录。
+
 #### 技术栈与目录
 
 核心技术包括 Electron 40、React 19、TypeScript 5.9、Vite 7、tsup、Tailwind CSS 4、Zustand、xterm.js / node-pty、Monaco 和 Vitest。历史索引通过独立 worker 使用 Electron 内置的 `node:sqlite`；本地语音与语义模型使用 Transformers.js / ONNX。
@@ -183,7 +198,7 @@ pnpm exec tsc --project electron/tsconfig.json --noEmit
 src/                    React 界面、hooks、状态与主题
 electron/src/           主进程、preload、IPC 与本地服务
   lib/history/          历史索引、查询与语义模型 worker
-  lib/memory/           Hindsight 服务与记忆配置
+  lib/memory/           思源连接、权限与写入核对
 shared/                 跨进程类型、协议和公共逻辑
 scripts/                构建辅助与运行时/UI 验证脚本
 docs/                   设计分析与实施验证记录
@@ -198,11 +213,11 @@ public/                 静态资源
 
 品牌更名为 AstraDock 后，为继续读取已有会话和设置，Electron 的 `{userData}` 仍使用原 **Harnss** 用户数据目录。`openacpui-data`、`harnss-*` 的 `localStorage` 键和记忆库标识，以及 `.harnss/worktree.json` 配置路径也保留兼容名称。
 
-应用数据主要保存在 `{userData}/openacpui-data/`。会话位于 `sessions/`，主进程设置位于 `settings.json`，历史派生索引位于 `history/`，Hindsight 使用 `hindsight/`；部分界面偏好保存在 renderer 的 `localStorage`。
+应用数据主要保存在 `{userData}/openacpui-data/`。会话位于 `sessions/`，主进程设置位于 `settings.json`，历史派生索引位于 `history/`，思源集成仅在应用目录保存绑定和最小写入记录，笔记正文仍在思源；部分界面偏好保存在 renderer 的 `localStorage`。
 
 - 本地用量面板展示消息数量、活跃时长、代理运行时长及工具使用排行。它与向外部发送使用统计的开关独立。
 - 历史语义检索和 Whisper 在模型下载后于本机执行；代理请求和 MCP 服务按各自的配置联网。
-- Hindsight 的本地存储不代表模型处理完全离线；具体取决于所配置的模型提供商。
+- 记忆子系统仅连接本机；当前会话模型的运行位置由引擎配置决定。旧后端已移除，历史数据不会在升级时被静默删除。
 - 当前默认启用 PostHog 使用统计与错误追踪，可在 **设置 → 分析（Analytics）** 关闭。
 
 开发日志位于仓库 `logs/main-*.log`；安装版日志位于 `{userData}/logs/main-*.log`。
@@ -253,7 +268,7 @@ This README describes the **`hy_dev` development branch** of [lihzzz/astradock](
 | Project Apps | Manage project launch commands, ports, runtime status, logs, and browser previews through Apps, and bring app context into agent conversations. |
 | Conversation history | Search across projects and Spaces, filter by engine, date, or archive status, explore an activity heatmap and timeline, and return to the original message. Local semantic and hybrid search are optional. |
 | Capture and organize | Wake the app with global shortcuts, dictate, analyze clipboard text, select multiple sessions, batch archive/delete/export to Markdown, and copy tool results. |
-| Extensions and memory | Configure MCP per project, browse the ACP Agent Store and local Skills, and optionally enable Hindsight memory or Cua Driver desktop tools. |
+| Extensions and memory | Configure MCP per project, browse the ACP Agent Store and local Skills, and optionally enable local SiYuan memory or Cua Driver desktop tools. |
 | Personalization and usage | Switch between Chinese and English, choose theme presets and time-based themes, adjust density and motion, use color-vision palettes and ambient sound, and inspect local message and activity statistics. |
 
 Models, permission options, context compaction, and subagent capabilities depend on the engine and its version. Claude and Codex support plan mode. Codex also has goal and token-budget controls and a model fingerprint diagnostic panel.
@@ -309,8 +324,8 @@ AstraDock provides the client and workspace. Model access uses your own agent ac
 
 | Agent | Integration | Setup |
 | --- | --- | --- |
-| Claude Code | Anthropic Claude Agent SDK | Select automatic detection, managed installation, or a custom executable in **Settings → Engines**, and configure Claude authentication. |
-| Codex | JSON-RPC app-server | Supports automatic detection, managed download, or a custom path. The app exposes ChatGPT and API key login flows. Features depend on the installed Codex version. |
+| Claude Code | Anthropic Claude Agent SDK | Uses your system installation by default. Scan installed executables or select a custom path in **Settings → Engines**, and configure Claude authentication. |
+| Codex | JSON-RPC app-server | Uses your system installation in its original location. Scan installed executables or select a custom path in **Settings → Engines**. The app exposes ChatGPT and API key login flows. Features depend on the installed Codex version. |
 | OpenCode | ACP, launched with `opencode acp` | Install and configure OpenCode first. AstraDock uses `PATH` unless an absolute executable path is set in engine settings. |
 | Other ACP agents | Agent Client Protocol | Browse **Settings → ACP Agents → Agent Store**, or define the command, arguments, and environment variables in **My Agents**. Runtime and authentication requirements are agent-specific. |
 
@@ -337,15 +352,28 @@ Manage MCP servers in the **MCP Servers** panel on the project's right-hand tool
 
 #### Long-term memory and desktop tools
 
-**Settings → Long-term memory** manages a local Hindsight service. Configure the model provider, model, optional Base URL, and API key; test the connection and save the key. Prepare `uv`/`uvx` and service dependencies through the setup flow, then enable memory. The default port is `8888`. Features include user and project memory, recall injection, and memory browsing and maintenance. Memory and automatic retention are off by default. The service runs locally, but extraction and recall may call your configured external model provider.
+**Settings → Long-term memory** connects to your running local SiYuan instance (default `http://127.0.0.1:6806`). Probe the connection, confirm its workspace and anchor document, then bind project read scopes and one append-only memory document. The current agent summarizes verified knowledge and saves it without per-item approval or a separate extraction model. Selected blocks are read again before use. Offline SiYuan means unavailable memory, never a stale note fallback. Personal reads and automatic writes are separately authorized. Unconfirmed writes are reconciled, not blindly retried.
 
 **Settings → Engines → Computer Use runtime** adds independent Cua Driver MCP desktop tools to newly started sessions. It is off by default and can use the bundled native runtime or an external `cua-driver` executable. Check runtime status and grant the required operating-system permissions after enabling it. Restart existing sessions to load the tools.
 
-The Codex fingerprint probe makes three short model requests and compares the responses with a local ModelTrace reference bank. Results are statistical diagnostics, not proof of the backend model's identity.
+The Codex fingerprint probe can test fresh sessions or the current session. Current-session probes use temporary forks with the session's model, provider, and reasoning effort. It makes three short model requests and replaces timed-out samples once, comparing the responses with a local ModelTrace reference bank. The panel distinguishes the server's model label from statistical candidates, leaves unlisted models unclassified, and retains the last valid result after a failed probe. Results are statistical diagnostics, not proof of the backend model's identity.
 
 <a id="en-dev"></a>
 
 ### Development and packaging
+
+#### Packaging version rule
+
+**Before every packaging run, increase `version` in `package.json` to a version higher than the previous packaged version. Never reuse a packaged version number.** This applies to local validation packages and official releases, including `pnpm dist`, `pnpm dist:fast`, `pnpm dist:mac`, `pnpm dist:win`, `pnpm dist:linux`, and direct `electron-builder` invocations.
+
+Use a patch increment by default; use minor / major increments for new features or breaking changes according to semantic versioning. For example, before packaging for Windows:
+
+```bash
+pnpm version patch --no-git-tag-version
+pnpm dist:win
+```
+
+`package.json` is the version source of truth; changing only a Git tag or artifact filename is insufficient. For official releases, the Git tag and release version must also match.
 
 #### Commands
 
@@ -394,6 +422,8 @@ pnpm exec tsc --project electron/tsconfig.json --noEmit
 
 A successful bundle does not imply a clean type check. Known diagnostics and validation limits are recorded in the [implementation and validation record](docs/productivity-enhancements/implementation-status.md).
 
+See the [runtime reliability and performance plan](docs/runtime-optimization/README.md) for implementation status and validation limits.
+
 #### Stack and layout
 
 The main stack is Electron 40, React 19, TypeScript 5.9, Vite 7, tsup, Tailwind CSS 4, Zustand, xterm.js / node-pty, Monaco, and Vitest. History indexing uses Electron's built-in `node:sqlite` in a separate worker. Local speech and semantic models use Transformers.js / ONNX.
@@ -402,7 +432,7 @@ The main stack is Electron 40, React 19, TypeScript 5.9, Vite 7, tsup, Tailwind 
 src/                    React UI, hooks, state, and themes
 electron/src/           Main process, preload, IPC, and local services
   lib/history/          History indexing, search, and embedding workers
-  lib/memory/           Hindsight service and memory configuration
+  lib/memory/           SiYuan connection, access policy and write reconciliation
 shared/                 Cross-process types, protocols, and shared logic
 scripts/                Build helpers and runtime/UI verification scripts
 docs/                   Design analysis and validation records
@@ -417,11 +447,11 @@ public/                 Static assets
 
 After the AstraDock rename, Electron's `{userData}` continues to use the original **Harnss** user data directory to preserve existing conversations and settings. The `openacpui-data` directory, `harnss-*` localStorage keys and memory bank identifiers, and `.harnss/worktree.json` configuration path also retain their compatibility names.
 
-Most application data lives in `{userData}/openacpui-data/`. Conversations live in `sessions/`, main-process settings in `settings.json`, the derived history index in `history/`, and Hindsight data in `hindsight/`. Some interface preferences use renderer `localStorage`.
+Most application data lives in `{userData}/openacpui-data/`. Conversations live in `sessions/`, main-process settings in `settings.json`, the derived history index in `history/`, and SiYuan bindings/write metadata in dedicated files (note bodies stay in SiYuan). Some interface preferences use renderer `localStorage`.
 
 - The local usage dashboard shows message counts, active time, agent runtime, and tool rankings. It operates independently of the external usage-reporting toggle.
 - Semantic history search and Whisper inference run locally after model downloads. Agent requests and MCP servers use the network according to their configuration.
-- Local Hindsight storage does not imply offline model processing; that depends on the configured model provider.
+- The memory subsystem only connects locally; the conversation model location depends on engine settings. The old backend is removed; upgrades do not silently delete historical user data.
 - PostHog usage reporting and error tracking are currently enabled by default. Disable them in **Settings → Analytics**.
 
 Development logs are in the repository's `logs/main-*.log`; packaged application logs are in `{userData}/logs/main-*.log`.

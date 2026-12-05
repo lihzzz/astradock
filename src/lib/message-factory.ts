@@ -1,19 +1,28 @@
 import type { UIMessage, ImageAttachment } from "@/types";
+import { registerLiveRetryError } from "./session/live-retry-errors";
 
 export function nextId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
 /** Create a system-role UIMessage (info or error). */
-export function createSystemMessage(content: string, isError?: boolean, retryable?: boolean): UIMessage {
-  return {
+export function createSystemMessage(
+  content: string,
+  isError?: boolean,
+  retryable?: boolean,
+  continuable?: boolean,
+): UIMessage {
+  const message: UIMessage = {
     id: nextId(isError ? "sys-err" : "sys"),
     role: "system",
     content,
     isError: isError || undefined,
     retryable: retryable || undefined,
+    continuable: continuable || undefined,
     timestamp: Date.now(),
   };
+  registerLiveRetryError(message);
+  return message;
 }
 
 /** Create a user-role UIMessage with optional images and display text. */

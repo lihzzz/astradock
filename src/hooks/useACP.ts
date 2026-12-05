@@ -1,3 +1,4 @@
+import { snapshotStreamingMessages } from "@/lib/session/message-snapshot";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import type {
@@ -18,7 +19,8 @@ import { extractTaskSubagentSteps, getTaskStatus, isTaskToolName } from "@/lib/e
 import { suppressNextSessionCompletion } from "@/lib/notification-utils";
 import { captureException } from "@/lib/analytics/analytics";
 import { createSystemMessage, createUserMessage, nextId } from "@/lib/message-factory";
-import { isRetryableUpstreamError } from "@/lib/session/retry";
+import { hasTurnProgress, isRetryableUpstreamError } from "@/lib/session/retry";
+import { reduceAcpUsage } from "@/lib/engine/acp-usage";
 import { useEngineBase } from "./useEngineBase";
 
 interface UseACPOptions {
@@ -59,6 +61,7 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
 
   const [configOptions, setConfigOptions] = useState<ACPConfigOption[]>(initialConfigOptions ?? []);
   const [configOptionsLoading, setConfigOptionsLoading] = useState(false);
+  const configRequestRevision = useRef(0);
   const [slashCommands, setSlashCommands] = useState<SlashCommand[]>(initialSlashCommands ?? []);
   const [authRequired, setAuthRequired] = useState(false);
   const [authMethods, setAuthMethods] = useState<ACPAuthMethod[]>([]);
@@ -84,7 +87,8 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
 
   // Engine-specific reset — runs after base reset via the same sessionId dependency
   useEffect(() => {
-    acpPermissionRef.current = initialRawAcpPermission ?? null;
+    configRequestRevision.current++;
+    acpPermissionRef.current = base.restoredStateRef.current ? base.restoredStateRef.current.rawAcpPermission : initialRawAcpPermission ?? null;
     activeTaskRef.current = null;
     setConfigOptions(initialConfigOptions ?? []);
     setConfigOptionsLoading(false);
@@ -92,6 +96,13 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
     setAuthRequired(false);
     setAuthMethods([]);
     buffer.current.reset();
+    const streaming = base.messagesRef.current.findLast((message) => message.role === "assistant" && message.isStreaming);
+    if (streaming) {
+      buffer.current.messageId = streaming.id;
+      buffer.current.appendText(streaming.content);
+      if (streaming.thinking) buffer.current.appendThinking(streaming.thinking);
+      buffer.current.thinkingComplete = !!streaming.thinkingComplete;
+    }
     cancelPendingFlush();
   }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -345,25 +356,14 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
       setConfigOptionsLoading(false);
     } else if (kind === "usage_update") {
       const uu = update as Extract<typeof update, { sessionUpdate: "usage_update" }>;
-      if (uu.size != null || uu.used != null) {
-        setContextUsage(prev => ({
-          inputTokens: uu.used ?? prev?.inputTokens ?? 0,
-          outputTokens: prev?.outputTokens ?? 0,
-          cacheReadTokens: prev?.cacheReadTokens ?? 0,
-          cacheCreationTokens: prev?.cacheCreationTokens ?? 0,
-          contextWindow: uu.size ?? prev?.contextWindow ?? 0,
-        }));
-      }
-      if (uu.cost) {
-        acpLog("COST", { amount: uu.cost.amount, currency: uu.cost.currency });
-        setTotalCost(prev => prev + uu.cost!.amount);
-      }
+      setContextUsage(prev => reduceAcpUsage({ totalCost: 0, contextUsage: prev }, uu).contextUsage);
+      setTotalCost(prev => reduceAcpUsage({ totalCost: prev, contextUsage: null }, uu).totalCost);
     } else if (kind === "session_info_update") {
       const si = update as Extract<typeof update, { sessionUpdate: "session_info_update" }>;
       acpLog("SESSION_INFO", { title: si.title });
     } else if (kind === "current_mode_update") {
       const cm = update as Extract<typeof update, { sessionUpdate: "current_mode_update" }>;
-      acpLog("MODE_UPDATE", { modeId: cm.currentModeId });
+      setConfigOptions(prev => prev.map(option => option.category === "mode" ? { ...option, currentValue: cm.currentModeId } : option));
     } else if (kind === "available_commands_update") {
       const acu = update as ACPAvailableCommandsUpdate;
       acpLog("COMMANDS_UPDATE", { count: acu.availableCommands?.length });
@@ -381,25 +381,30 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
 
   useEffect(() => {
     if (!sessionId) return;
+    let disposed = false;
     acpLog("SESSION_CONNECTED", { sessionId: sessionId.slice(0, 8) });
     setIsConnected(true);
     setConfigOptionsLoading((initialConfigOptions?.length ?? 0) === 0);
 
     // Fetch any config options buffered in main process during the DRAFT→active transition
     // (events may have arrived before this listener was subscribed)
+    const fetchRevision = configRequestRevision.current;
     window.claude.acp.getConfigOptions(sessionId).then(result => {
+      if (disposed || sessionIdRef.current !== sessionId || fetchRevision !== configRequestRevision.current) return;
       if (result?.configOptions?.length) {
         acpLog("CONFIG_FETCHED", { count: result.configOptions.length });
         setConfigOptions(result.configOptions as ACPConfigOption[]);
       }
       setConfigOptionsLoading(false);
     }).catch(() => {
+      if (disposed || sessionIdRef.current !== sessionId) return;
       setConfigOptionsLoading(false);
       /* session may have been stopped */
     });
 
     // Fetch any available commands buffered in main process during the DRAFT→active transition
     window.claude.acp.getAvailableCommands(sessionId).then(result => {
+      if (disposed || sessionIdRef.current !== sessionId) return;
       if (result?.commands?.length) {
         acpLog("COMMANDS_FETCHED", { count: result.commands.length });
         setSlashCommands(result.commands.map(cmd => ({
@@ -491,6 +496,7 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
     const unsubExit = window.claude.acp.onExit((data: { _sessionId: string; code: number | null; error?: string }) => {
       if (data._sessionId !== sessionIdRef.current) return;
       acpLog("SESSION_EXIT", { code: data.code, error: data.error });
+      const wasProcessing = base.isProcessingRef.current;
       setIsConnected(false);
       setIsProcessing(false);
       setIsCompacting(false);
@@ -499,12 +505,13 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
         const errorDetail = data.error || `Agent process exited with code ${data.code}`;
         setMessages((prev) => [
           ...prev,
-          createSystemMessage(errorDetail, true, isRetryableUpstreamError(errorDetail)),
+          createSystemMessage(errorDetail, true, wasProcessing && isRetryableUpstreamError(errorDetail)),
         ]);
       }
     });
 
     return () => {
+      disposed = true;
       unsubEvent(); unsubPermission(); unsubTurnComplete(); unsubExit();
       cancelPendingFlush();
     };
@@ -545,8 +552,8 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
   }, [sessionId, pushSystemError]);
 
   /** Send a message without adding it to chat (used for queued messages already in the UI) */
-  const sendRaw = useCallback(async (text: string, images?: ImageAttachment[]) => {
-    if (!sessionId) return;
+  const sendRaw = useCallback(async (text: string, images?: ImageAttachment[]): Promise<boolean> => {
+    if (!sessionId) return false;
     acpLog("SEND_RAW", { session: sessionId.slice(0, 8), textLen: text.length });
     setIsProcessing(true);
     try {
@@ -555,13 +562,16 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
         acpLog("SEND_RAW_ERROR", { session: sessionId.slice(0, 8), error: result.error });
         pushSystemError(`ACP prompt error: ${result.error}`, isRetryableUpstreamError(result.error ?? ""));
         setIsProcessing(false);
+        return false;
       }
+      return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       acpLog("SEND_RAW_ERROR", { session: sessionId.slice(0, 8), error: msg });
       captureException(err instanceof Error ? err : new Error(msg), { label: "ACP_SEND_RAW_ERR" });
       pushSystemError(`ACP prompt error: ${msg}`, isRetryableUpstreamError(msg));
       setIsProcessing(false);
+      return false;
     }
   }, [sessionId, pushSystemError]);
 
@@ -579,6 +589,12 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
     suppressNextSessionCompletion(sessionId);
     finalizeStreamingMessage();
     closePendingTools();
+    setMessages((prev) => {
+      const userIndex = prev.findLastIndex((message) => message.role === "user" && !message.isQueued);
+      return userIndex >= 0 && hasTurnProgress(prev, userIndex)
+        ? [...prev, createSystemMessage("Turn interrupted.", false, false, true)]
+        : prev;
+    });
     setPendingPermission(null);
     setIsProcessing(false);
     setIsCompacting(false);
@@ -637,7 +653,9 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
   const setConfig = useCallback(async (configId: string, value: string) => {
     if (!sessionId) return { error: "ACP session not found." };
     acpLog("CONFIG_SET", { session: sessionId.slice(0, 8), configId, value });
+    const revision = ++configRequestRevision.current;
     const result = await window.claude.acp.setConfig(sessionId, configId, value);
+    if (sessionIdRef.current !== sessionId || configRequestRevision.current !== revision) return result;
     if (result.configOptions) {
       setConfigOptions(result.configOptions);
     }
@@ -693,6 +711,7 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
   }, []);
 
   return {
+    getMessagesSnapshot: () => snapshotStreamingMessages(base.messagesRef.current, buffer.current.messageId, buffer.current.getText(), buffer.current.getThinking(), buffer.current.thinkingComplete),
     isReadyForSession: base.isReadyForSession,
     messages, setMessages,
     isProcessing, setIsProcessing,
@@ -704,6 +723,7 @@ export function useACP({ sessionId, initialMessages, initialConfigOptions, initi
     reconnectMessage,
     send, sendRaw, stop, interrupt, compact,
     pendingPermission, respondPermission,
+    getRawPermission: () => acpPermissionRef.current,
     setPermissionMode,
     configOptions, setConfigOptions, setConfig, configOptionsLoading,
     slashCommands,

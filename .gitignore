@@ -12,9 +12,40 @@ docs/
 /docs/productivity-enhancements/*
 !/docs/productivity-enhancements/system-analysis.md
 !/docs/productivity-enhancements/implementation-status.md
+!/docs/project-apps/
+/docs/project-apps/*
+!/docs/project-apps/integration-plan.md
+!/docs/project-apps/user-guide.md
+!/docs/project-apps/implementation-status.md
+!/docs/task-workbench/
+/docs/task-workbench/*
+!/docs/task-workbench/iteration-plan.md
+!/docs/task-workbench/implementation-status.md
+!/docs/task-workbench/user-guide.md
 /release/
 .cache/
 .claude/agent-memory/
 frontend/
 cli
 .idea/
+/outputs/
+.workbuddy-ai/
+!/docs/session-consistency.md
+
+# Track the SiYuan memory design and implementation evidence.
+!/docs/siyuan-memory/
+/docs/siyuan-memory/*
+!/docs/siyuan-memory/implementation-plan.md
+!/docs/siyuan-memory/implementation-status.md
+!/docs/siyuan-memory/user-guide.md
+!/docs/siyuan-memory/intelligence-upgrade-plan.md
+!/docs/siyuan-memory/intelligence-upgrade-status.md
+
+# Track the runtime reliability and performance optimization plan.
+!/docs/runtime-optimization/
+/docs/runtime-optimization/*
+!/docs/runtime-optimization/*.md
+!/docs/runtime-optimization/code-baseline.json
+
+# Track Council architecture, capability boundaries and verification commands.
+!/docs/council-implementation.md

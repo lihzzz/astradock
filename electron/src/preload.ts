@@ -1,8 +1,14 @@
+import type { CouncilsApi, CouncilSnapshot, CouncilDelta } from "@shared/types/council";
 import { contextBridge, ipcRenderer, IpcRendererEvent } from "electron";
 import type { CodexFingerprintProbeRequest } from "@shared/types/codex-fingerprint";
+import type { CodexCandyTestRequest } from "@shared/types/codex-model-test";
 import type { BackgroundEffectState } from "@shared/types/background-effect";
 import type { BatchJob, BatchPreparedRequest, BatchStartRequest, HistoryApi, HistoryIndexStatus, QuickCaptureApi, QuickCaptureTarget, QuickCaptureUpdate, SessionBatchApi, SessionResumeSource } from "@shared/types/productivity";
 import { applyBackgroundEffectClasses } from "@shared/lib/background-effect-classes";
+import type { AppEvent, ProjectAppsApi } from "@shared/types/project-apps";
+import type { TasksApi, TaskSnapshot } from "@shared/types/tasks";
+import type { ProjectAppAgentPermissionEvent } from "@shared/types/project-app-agent";
+import type { ComposerPredictionRequest } from "@shared/types/composer-prediction";
 
 interface PreloadDocument {
   addEventListener: (type: string, listener: () => void, options: { once: boolean }) => void;
@@ -24,7 +30,7 @@ interface PreloadGlobals {
 }
 
 import type { ThemeOption as ThemeSource, MacBackgroundEffect } from "@shared/types/settings";
-import type { MemoryProjectConfig } from "@shared/types/memory";
+import type { MemoryProjectConfig, MemoryEvent } from "@shared/types/memory";
 
 function readStoredThemeSource(storage: PreloadStorage | undefined): ThemeSource {
   const stored = storage?.getItem("harnss-theme");
@@ -84,7 +90,73 @@ try {
   console.error("[preload] early setup failed:", e);
 }
 
+const projectApps: ProjectAppsApi = {
+  pendingAgentPermissions: () => ipcRenderer.invoke("project-apps:agent-permissions"),
+  respondAgentPermission: (response) => ipcRenderer.invoke("project-apps:agent-permission-response", response),
+  onAgentPermission: (callback) => {
+    const listener = (_event: IpcRendererEvent, event: ProjectAppAgentPermissionEvent) => callback(event);
+    ipcRenderer.on("project-apps:agent-permission", listener);
+    return () => ipcRenderer.removeListener("project-apps:agent-permission", listener);
+  },
+  list: () => ipcRenderer.invoke("project-apps:list"),
+  markUsed: (appId) => ipcRenderer.invoke("project-apps:mark-used", appId),
+  workspaces: (projectId) => ipcRenderer.invoke("project-apps:workspaces", projectId),
+  validateWorkspace: (workspace) => ipcRenderer.invoke("project-apps:validate-workspace", workspace),
+  discover: (workspace) => ipcRenderer.invoke("project-apps:discover", workspace),
+  save: (request) => ipcRenderer.invoke("project-apps:save", request),
+  remove: (request) => ipcRenderer.invoke("project-apps:remove", request),
+  start: (request) => ipcRenderer.invoke("project-apps:start", request),
+  stop: (request) => ipcRenderer.invoke("project-apps:stop", request),
+  restart: (request) => ipcRenderer.invoke("project-apps:restart", request),
+  logs: (request) => ipcRenderer.invoke("project-apps:logs", request),
+  prepareContext: (request) => ipcRenderer.invoke("project-apps:prepare-context", request),
+  links: (appId) => ipcRenderer.invoke("project-apps:links", appId),
+  linkSession: (link) => ipcRenderer.invoke("project-apps:link-session", link),
+  exportConfig: (ids) => ipcRenderer.invoke("project-apps:export-config", ids),
+  importConfig: (request) => ipcRenderer.invoke("project-apps:import-config", request),
+  onEvent: (callback) => {
+    const listener = (_event: IpcRendererEvent, event: AppEvent) => callback(event);
+    ipcRenderer.on("project-apps:event", listener);
+    return () => ipcRenderer.removeListener("project-apps:event", listener);
+  },
+};
+
+const tasks: TasksApi = {
+  list: () => ipcRenderer.invoke("tasks:list"), create: (input) => ipcRenderer.invoke("tasks:create", input),
+  prepare: (input) => ipcRenderer.invoke("tasks:prepare", input), abandonDraft: (input) => ipcRenderer.invoke("tasks:abandon-draft", input),
+  addDeliverable: (input) => ipcRenderer.invoke("tasks:add-deliverable", input), review: (input) => ipcRenderer.invoke("tasks:review", input),
+  revealFile: (id) => ipcRenderer.invoke("tasks:reveal-file", id),
+  onChanged: (callback) => {
+    const listener = (_event: IpcRendererEvent, snapshot: TaskSnapshot) => callback(snapshot);
+    ipcRenderer.on("tasks:changed", listener);
+    return () => ipcRenderer.removeListener("tasks:changed", listener);
+  },
+};
+
+const councils: CouncilsApi = {
+  list: () => ipcRenderer.invoke("councils:list"),
+  capabilities: () => ipcRenderer.invoke("councils:capabilities"),
+  create: (input) => ipcRenderer.invoke("councils:create", input),
+  start: (input) => ipcRenderer.invoke("councils:start", input),
+  command: (input) => ipcRenderer.invoke("councils:command", input),
+  supplement: (input) => ipcRenderer.invoke("councils:supplement", input),
+  taskBrief: (input) => ipcRenderer.invoke("councils:task-brief", input),
+  remove: (id) => ipcRenderer.invoke("councils:remove", id),
+  onChanged: (callback) => {
+    const listener = (_event: IpcRendererEvent, state: CouncilSnapshot) => callback(state);
+    ipcRenderer.on("councils:changed", listener);
+    return () => ipcRenderer.removeListener("councils:changed", listener);
+  },
+  onDelta: (callback) => {
+    const listener = (_event: IpcRendererEvent, event: CouncilDelta) => callback(event);
+    ipcRenderer.on("councils:delta", listener);
+    return () => ipcRenderer.removeListener("councils:delta", listener);
+  },
+};
 contextBridge.exposeInMainWorld("claude", {
+  councils,
+  tasks,
+  projectApps,
   getGlassSupported: () => ipcRenderer.invoke("app:getGlassSupported"),
   getBackgroundEffect: () => ipcRenderer.invoke("app:get-background-effect"),
   setTransparency: (enabled: boolean) => ipcRenderer.invoke("app:set-transparency", enabled),
@@ -144,6 +216,7 @@ contextBridge.exposeInMainWorld("claude", {
     ipcRenderer.invoke("claude:set-thinking", { sessionId, thinkingEnabled }),
   version: () => ipcRenderer.invoke("claude:version"),
   binaryStatus: () => ipcRenderer.invoke("claude:binary-status"),
+  scanBinaries: () => ipcRenderer.invoke("claude:scan-binaries"),
   computerUseStatus: () => ipcRenderer.invoke("computer-use:status"),
   computerUseRequestPermissions: () => ipcRenderer.invoke("computer-use:request-permissions"),
   supportedModels: (sessionId: string) => ipcRenderer.invoke("claude:supported-models", sessionId),
@@ -190,6 +263,14 @@ contextBridge.exposeInMainWorld("claude", {
     reorder: (projectId: string, targetProjectId: string) => ipcRenderer.invoke("projects:reorder", projectId, targetProjectId),
   },
   sessions: {
+    historyPage: (query: import("@shared/types/runtime-history").ThreadPageQuery) => ipcRenderer.invoke("sessions:history-page", query),
+    historyChunk: (query: import("@shared/types/runtime-history").ThreadChunkQuery) => ipcRenderer.invoke("sessions:history-chunk", query),
+    onFlush: (callback: (id: string) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, id: string) => callback(id);
+      ipcRenderer.on("sessions:flush", handler);
+      return () => ipcRenderer.removeListener("sessions:flush", handler);
+    },
+    flushed: (id: string, error?: string) => ipcRenderer.send("sessions:flushed", { id, error }),
     batch: {
       recoveries: () => ipcRenderer.invoke("sessions:batch-recoveries"),
       start: (request: BatchStartRequest) => ipcRenderer.invoke("sessions:batch-start", request),
@@ -213,8 +294,12 @@ contextBridge.exposeInMainWorld("claude", {
     list: (projectId: string) => ipcRenderer.invoke("sessions:list", projectId),
     delete: (projectId: string, sessionId: string) => ipcRenderer.invoke("sessions:delete", projectId, sessionId),
     search: (projectIds: string[], query: string) => ipcRenderer.invoke("sessions:search", { projectIds, query }),
-    updateMeta: (projectId: string, sessionId: string, patch: { pinned?: boolean; folderId?: string | null; branch?: string; archived?: boolean }) =>
+    updateMeta: (projectId: string, sessionId: string, patch: import("@shared/lib/session-persistence").SessionMetadataPatch) =>
       ipcRenderer.invoke("sessions:update-meta", { projectId, sessionId, patch }),
+    prepareHandoff: (input: import("@shared/types/session-handoff").PrepareHandoffInput) => ipcRenderer.invoke("sessions:prepare-handoff", input),
+    handoffState: (input: { operationId: string; state: "target_created" | "dispatch_confirmed" | "dispatch_unknown"; targetConversationId: string }) => ipcRenderer.invoke("sessions:handoff-state", input),
+    saveTransferContext: (markdown: string) =>
+      ipcRenderer.invoke("sessions:save-transfer-context", markdown),
     exportMarkdown: (projectId: string, sessionId: string) =>
       ipcRenderer.invoke("sessions:export-markdown", { projectId, sessionId }),
   },
@@ -307,6 +392,10 @@ contextBridge.exposeInMainWorld("claude", {
       ipcRenderer.invoke("acp:permission_response", { sessionId, requestId, optionId }),
     setConfig: (sessionId: string, configId: string, value: string) =>
       ipcRenderer.invoke("acp:set-config", { sessionId, configId, value }),
+    getCapabilities: (sessionId: string) => ipcRenderer.invoke("acp:get-capabilities", sessionId),
+    listSessions: (sessionId: string, cursor?: string) => ipcRenderer.invoke("acp:list-sessions", { sessionId, cursor }),
+    readSession: (sessionId: string, agentSessionId: string) => ipcRenderer.invoke("acp:read-session", { sessionId, agentSessionId }),
+    forkSession: (sessionId: string) => ipcRenderer.invoke("acp:fork-session", { sessionId }),
     getConfigOptions: (sessionId: string) =>
       ipcRenderer.invoke("acp:get-config-options", sessionId),
     getAvailableCommands: (sessionId: string) =>
@@ -355,6 +444,7 @@ contextBridge.exposeInMainWorld("claude", {
     listApps: (sessionId: string) => ipcRenderer.invoke("codex:list-apps", sessionId),
     listModels: () => ipcRenderer.invoke("codex:list-models"),
     fingerprintProbe: (options: CodexFingerprintProbeRequest) => ipcRenderer.invoke("codex:fingerprint-probe", options),
+    modelTest: (options: CodexCandyTestRequest) => ipcRenderer.invoke("codex:model-test", options),
     authStatus: () => ipcRenderer.invoke("codex:auth-status"),
     login: (sessionId: string, type: "apiKey" | "chatgpt", apiKey?: string) =>
       ipcRenderer.invoke("codex:login", { sessionId, type, apiKey }),
@@ -364,6 +454,7 @@ contextBridge.exposeInMainWorld("claude", {
       ipcRenderer.invoke("codex:set-model", { sessionId, model }),
     version: () => ipcRenderer.invoke("codex:version"),
     binaryStatus: () => ipcRenderer.invoke("codex:binary-status"),
+    scanBinaries: () => ipcRenderer.invoke("codex:scan-binaries"),
     computerUseStatus: () => ipcRenderer.invoke("codex:computer-use-status"),
     onEvent: (callback: (data: unknown) => void) => {
       const listener = (_event: IpcRendererEvent, data: unknown) => callback(data);
@@ -408,25 +499,33 @@ contextBridge.exposeInMainWorld("claude", {
       return () => ipcRenderer.removeListener("settings:changed", listener);
     },
   },
+  composerPrediction: {
+    request: (request: ComposerPredictionRequest) => ipcRenderer.invoke("composer-prediction:request", request),
+    cancel: (requestId: string) => ipcRenderer.invoke("composer-prediction:cancel", requestId),
+  },
   skills: {
     list: () => ipcRenderer.invoke("skills:list"),
   },
   memory: {
+    reviewSources: (id: string, sources: string[]) => ipcRenderer.invoke("memory:review-sources", id, sources),
+    openReference: (id: string, ref: string) => ipcRenderer.invoke("memory:open-reference", id, ref),
+    correct: (id: string, ref: string, hash: string, text: string) => ipcRenderer.invoke("memory:correct", id, ref, hash, text),
+    trace: (id: string) => ipcRenderer.invoke("memory:trace", id),
+    feedback: (id: string, ref: string, hash: string, signal: import("@shared/types/memory-intelligence").MemoryFeedbackSignal) => ipcRenderer.invoke("memory:feedback", id, ref, hash, signal),
+    onEvent: (callback: (event: MemoryEvent) => void) => { const listener = (_event: IpcRendererEvent, value: MemoryEvent) => callback(value); ipcRenderer.on("memory:event", listener); return () => ipcRenderer.removeListener("memory:event", listener); },
     getStatus: () => ipcRenderer.invoke("memory:get-status"),
-    setLlmKey: (key: string) => ipcRenderer.invoke("memory:set-llm-key", key),
-    clearLlmKey: () => ipcRenderer.invoke("memory:clear-llm-key"),
-    testConnection: (key?: string) => ipcRenderer.invoke("memory:test-connection", key),
-    daemonStart: () => ipcRenderer.invoke("memory:daemon-start"),
-    daemonStop: () => ipcRenderer.invoke("memory:daemon-stop"),
-    daemonInstallDeps: () => ipcRenderer.invoke("memory:daemon-install-deps"),
-    listDocuments: (bankId: string) => ipcRenderer.invoke("memory:list-documents", bankId),
-    listMemories: (bankId: string) => ipcRenderer.invoke("memory:list-memories", bankId),
-    updateMemory: (bankId: string, memoryId: string, patch: Record<string, unknown>) => ipcRenderer.invoke("memory:update-memory", { bankId, memoryId, patch }),
-    runGoldenSet: (bankId: string) => ipcRenderer.invoke("memory:run-golden-set", bankId),
-    deleteDocument: (bankId: string, documentId: string) => ipcRenderer.invoke("memory:delete-document", { bankId, documentId }),
-    retainManual: (sessionId: string, content: string) => ipcRenderer.invoke("memory:retain-manual", { sessionId, content }),
-    getProjectConfig: (projectId: string) => ipcRenderer.invoke("memory:get-project-config", projectId),
-    setProjectConfig: (projectId: string, patch: Partial<MemoryProjectConfig>) => ipcRenderer.invoke("memory:set-project-config", { projectId, patch }),
+    connect: (url: string) => ipcRenderer.invoke("memory:connect", url),
+    openBrain: () => ipcRenderer.invoke("memory:open-brain"),
+    probe: (url: string) => ipcRenderer.invoke("memory:probe", url),
+    setToken: (token: string) => ipcRenderer.invoke("memory:set-token", token),
+    getProjectConfig: (id: string) => ipcRenderer.invoke("memory:get-project-config", id),
+    setProjectConfig: (id: string, config: MemoryProjectConfig) => ipcRenderer.invoke("memory:set-project-config", id, config),
+    sessionRecall: (id: string) => ipcRenderer.invoke("memory:session-recall", id),
+    skipNextRecall: (id: string, skip: boolean) => ipcRenderer.invoke("memory:skip-next-recall", id, skip),
+    rememberSession: (id: string, text: string) => ipcRenderer.invoke("memory:remember-session", id, text),
+    remember: (id: string, text: string, scope: "project" | "personal") => ipcRenderer.invoke("memory:remember", id, text, scope),
+    writes: (id: string) => ipcRenderer.invoke("memory:writes", id),
+    reconcile: (id: string, operationId: string) => ipcRenderer.invoke("memory:reconcile", id, operationId),
   },
   analytics: {
     capture: (event: string, properties?: Record<string, unknown>) =>
@@ -434,6 +533,7 @@ contextBridge.exposeInMainWorld("claude", {
   },
   usage: {
     get: (days: number) => ipcRenderer.invoke("usage:get", days),
+    getSessionTokens: (sessionId: string) => ipcRenderer.invoke("usage:session-tokens", sessionId),
     activity: (start: number, end: number) => ipcRenderer.send("usage:activity", start, end),
   },
   shortcuts: { getStatus: () => ipcRenderer.invoke("shortcuts:get-status") },

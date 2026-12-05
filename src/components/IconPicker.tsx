@@ -2,7 +2,7 @@ import { useState, useMemo } from "react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { icons } from "lucide-react";
+import { loadLucideIconCatalog, POPULAR_LUCIDE_ICON_NAMES, useLucideIconCatalog } from "@/lib/icon-utils";
 
 const CURATED_EMOJIS = [
   // Faces & People
@@ -26,15 +26,6 @@ const CURATED_EMOJIS = [
   "🎭", "🎬", "📡", "🧬", "🔒", "🏴‍☠️", "🚩", "🏁",
 ];
 
-// Popular lucide icon names — must match PascalCase keys in the `icons` map
-const POPULAR_ICONS = [
-  "Layers", "Rocket", "Code", "Terminal", "Globe", "Heart", "Star", "Zap",
-  "Shield", "Target", "Compass", "Flame", "Gem", "Crown", "Coffee", "Music",
-  "Camera", "Book", "Briefcase", "Cpu", "Database", "Feather", "Gift", "Home",
-  "Key", "Lamp", "Map", "Palette", "PenTool", "Puzzle", "Scissors", "Settings",
-  "Sparkles", "Sun", "Umbrella", "Wand", "Wrench", "Box", "Cloud", "Flag",
-];
-
 interface IconPickerProps {
   value: string;
   iconType: "emoji" | "lucide";
@@ -43,14 +34,17 @@ interface IconPickerProps {
 
 export function IconPicker({ value, iconType, onChange }: IconPickerProps) {
   const [search, setSearch] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
   const tab = iconType === "emoji" ? "emoji" : "icons";
+  const { catalog } = useLucideIconCatalog(searchFocused || search.trim().length > 0);
 
   const filteredIcons = useMemo(() => {
-    const allNames = Object.keys(icons);
-    if (!search) return POPULAR_ICONS.filter((n) => allNames.includes(n));
+    if (!search) {
+      return POPULAR_LUCIDE_ICON_NAMES.filter((name) => Object.prototype.hasOwnProperty.call(catalog, name));
+    }
     const q = search.toLowerCase();
-    return allNames.filter((n) => n.toLowerCase().includes(q)).slice(0, 80);
-  }, [search]);
+    return Object.keys(catalog).filter((n) => n.toLowerCase().includes(q)).slice(0, 80);
+  }, [catalog, search]);
 
   return (
     <Tabs defaultValue={tab} className="w-full">
@@ -81,13 +75,17 @@ export function IconPicker({ value, iconType, onChange }: IconPickerProps) {
         <Input
           placeholder="Search icons..."
           value={search}
+          onFocus={() => {
+            setSearchFocused(true);
+            void loadLucideIconCatalog().catch(() => undefined);
+          }}
           onChange={(e) => setSearch(e.target.value)}
           className="h-8 text-sm"
         />
         <ScrollArea className="h-48">
           <div className="grid grid-cols-8 gap-1 p-1">
             {filteredIcons.map((name) => {
-              const Icon = icons[name as keyof typeof icons];
+              const Icon = Object.prototype.hasOwnProperty.call(catalog, name) ? catalog[name] : undefined;
               if (!Icon) return null;
               return (
                 <button

@@ -1,3 +1,5 @@
+import { ACPSessionBrowser } from "@/components/ACPSessionBrowser";
+import type { ACPSessionBrowserProps } from "@/components/ACPSessionBrowser";
 import { memo, useState } from "react";
 import { ChevronDown, Info, Loader2, PanelLeft, Target, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -7,6 +9,7 @@ import { isMac } from "@/lib/utils";
 import type { AcpPermissionBehavior, CodexThreadGoal } from "@/types";
 import { CodexGoalDialog, CodexGoalStatus } from "@/components/codex";
 import { useI18n } from "@/lib/i18n";
+import { SessionTokenUsage } from "@/components/SessionTokenUsage";
 
 const PERMISSION_MODE_LABELS: Record<string, string> = {
   plan: "Plan",
@@ -28,13 +31,14 @@ interface ChatHeaderProps {
   isProcessing: boolean;
   model?: string;
   sessionId?: string;
+  chatSessionId: string | null;
   totalCost: number;
   title?: string;
   titleGenerating?: boolean;
-  planMode?: boolean;
   permissionMode?: string;
   acpPermissionBehavior?: AcpPermissionBehavior;
   onToggleSidebar: () => void;
+  onImportAcpSession?: ACPSessionBrowserProps["onImport"];
   showDevFill?: boolean;
   onSeedDevExampleConversation?: () => void;
   onSeedDevExampleSpaceData?: () => void;
@@ -58,13 +62,14 @@ export const ChatHeader = memo(function ChatHeader({
   isProcessing,
   model,
   sessionId,
+  chatSessionId,
   totalCost,
   title,
   titleGenerating,
-  planMode,
   permissionMode,
   acpPermissionBehavior,
   onToggleSidebar,
+  onImportAcpSession,
   showDevFill,
   onSeedDevExampleConversation,
   onSeedDevExampleSpaceData,
@@ -92,7 +97,6 @@ export const ChatHeader = memo(function ChatHeader({
   // Collect all session detail rows for the unified tooltip
   const detailRows: { label: string; value: string }[] = [];
   if (model) detailRows.push({ label: t("model"), value: model });
-  detailRows.push({ label: t("plan"), value: planMode ? t("on") : t("off") });
   if (permissionDisplay) detailRows.push({ label: t("permissions"), value: permissionDisplay });
   if (totalCost > 0) detailRows.push({ label: "Cost", value: `$${totalCost.toFixed(4)}` });
   if (sessionId) detailRows.push({ label: t("session"), value: sessionId });
@@ -169,8 +173,10 @@ export const ChatHeader = memo(function ChatHeader({
       ) : null}
 
       {/* Session info, split view toggle, and pane close */}
-      {(showGoal || showDevSeedButton || hasDetails || onClosePane) && (
-        <div className="ms-auto flex items-center gap-1.5">
+      {(chatSessionId || showGoal || showDevSeedButton || hasDetails || onClosePane) && (
+        <div className="ms-auto flex shrink-0 items-center gap-1.5">
+          {chatSessionId && onImportAcpSession && <ACPSessionBrowser sessionId={chatSessionId} isProcessing={isProcessing} onImport={onImportAcpSession} />}
+          {chatSessionId && <SessionTokenUsage key={chatSessionId} sessionId={chatSessionId} isProcessing={isProcessing} />}
           {onClosePane && (
             <Tooltip>
               <TooltipTrigger asChild>

@@ -14,6 +14,8 @@ export function toChatSession(
   return {
     id: session.id,
     conversationId: session.conversationId ?? session.id,
+    workspaceBinding: session.workspaceBinding,
+    origin: session.origin,
     projectId: session.projectId,
     title: session.title,
     createdAt: session.createdAt,
@@ -21,7 +23,8 @@ export function toChatSession(
     model: session.model,
     effort: toClaudeEffort(session.effort),
     permissionMode: session.permissionMode,
-    planMode: session.planMode,
+    // Plan mode was removed -- normalize legacy persisted sessions to off.
+    planMode: false,
     totalCost: session.totalCost ?? 0,
     isActive,
     engine: session.engine,
@@ -46,6 +49,8 @@ export function buildPersistedSession(
   return {
     id: session.id,
     conversationId: session.conversationId ?? session.id,
+    workspaceBinding: session.workspaceBinding,
+    origin: session.origin,
     projectId: session.projectId,
     title: session.title,
     createdAt: session.createdAt,

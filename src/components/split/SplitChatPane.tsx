@@ -10,6 +10,7 @@
  * BottomComposer; only the outer wrapper and tool strip differ.
  */
 
+import type { ACPSessionBrowserProps } from "@/components/ACPSessionBrowser";
 import React, { useMemo } from "react";
 import { motion } from "motion/react";
 import type { ChatSession, EngineId, InstalledAgent, TodoItem, BackgroundAgent } from "@/types";
@@ -63,6 +64,8 @@ export interface SplitChatPaneProps {
   showThinking: boolean;
   acpPermissionBehavior: "ask" | "auto_accept" | "allow_all";
   onAcpPermissionBehaviorChange: (behavior: "ask" | "auto_accept" | "allow_all") => void;
+
+  onImportAcpSession?: ACPSessionBrowserProps["onImport"];
 
   // Agents
   agents: InstalledAgent[];
@@ -156,6 +159,7 @@ function SplitChatPaneInner({
   agents,
   showDevFill,
   onSeedDevExampleConversation,
+  onImportAcpSession,
   onSeedDevExampleSpaceData,
   grabbedElements,
   onRemoveGrabbedElement,
@@ -249,12 +253,13 @@ function SplitChatPaneInner({
               isProcessing={paneState.isProcessing}
               model={paneController.paneHeaderModel}
               sessionId={paneState.sessionInfo?.sessionId}
+              chatSessionId={session?.id ?? null}
               totalCost={paneState.totalCost}
               title={session?.title}
               titleGenerating={session?.titleGenerating}
-              planMode={paneController.panePlanMode}
               permissionMode={paneController.panePermissionMode}
               acpPermissionBehavior={paneController.paneEngine === "acp" ? acpPermissionBehavior : undefined}
+              onImportAcpSession={paneController.paneEngine === "acp" ? onImportAcpSession : undefined}
               onToggleSidebar={displayIndex === 0 ? onToggleSidebar : () => {}}
               showDevFill={isActiveSessionPane ? showDevFill : false}
               onSeedDevExampleConversation={isActiveSessionPane ? onSeedDevExampleConversation : undefined}
@@ -272,6 +277,7 @@ function SplitChatPaneInner({
             />
           </div>
           <ChatView
+            cwd={paneState.sessionInfo?.cwd ?? projectPath}
             spaceId={spaceId}
             messages={paneState.messages}
             isProcessing={paneState.isProcessing}
@@ -301,11 +307,9 @@ function SplitChatPaneInner({
               queuedCount={isActiveSessionPane ? queuedCount : 0}
               model={paneController.paneModel}
               claudeEffort={paneController.paneClaudeEffort}
-              planMode={paneController.panePlanMode}
               permissionMode={paneController.panePermissionMode}
               onModelChange={paneController.handlePaneModelChange}
               onClaudeModelEffortChange={paneController.handlePaneClaudeModelEffortChange}
-              onPlanModeChange={paneController.handlePanePlanModeChange}
               onPermissionModeChange={paneController.handlePanePermissionModeChange}
               projectPath={projectPath}
               currentBranch={currentBranch}
@@ -336,6 +340,14 @@ function SplitChatPaneInner({
               onManageACPs={onManageACPs}
               inputHistory={inputHistory}
               inputHistorySessionId={sessionId}
+              predictionContext={{
+                sessionId,
+                engine: paneController.paneEngine ?? session?.engine,
+                model: paneState.sessionInfo?.model ?? paneController.paneModel ?? session?.model,
+                cwd: paneState.sessionInfo?.cwd ?? projectPath,
+                messages: paneState.messages,
+                active: isActiveSessionPane,
+              }}
               collaboration={session?.collaboration ?? (isActiveSessionPane ? draftCollaboration ?? null : null)}
               onCollaborationChange={onSessionCollaborationChange
                 ? (next) => onSessionCollaborationChange(sessionId, next)

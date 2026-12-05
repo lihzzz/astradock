@@ -144,63 +144,7 @@ function findRenderer(toolName: string): McpRenderer | null {
 
 // ── Public API ──
 
-/** Check if this tool has a specialized MCP renderer */
-export function hasMcpRenderer(toolName: string): boolean {
-  return !!findRenderer(toolName);
-}
-
-/** Extract a compact summary for the collapsed tool line */
-export function getMcpCompactSummary(toolName: string, toolInput: Record<string, unknown>): string {
-  if (/searchJiraIssuesUsingJql/.test(toolName)) {
-    return String(toolInput.jql ?? "").slice(0, 80);
-  }
-  if (/getJiraIssue/.test(toolName)) {
-    return String(toolInput.issueIdOrKey ?? "");
-  }
-  if (/getVisibleJiraProjects/.test(toolName)) {
-    return toolInput.searchString ? `"${toolInput.searchString}"` : "all projects";
-  }
-  if (/searchConfluenceUsingCql/.test(toolName)) {
-    return String(toolInput.cql ?? "").slice(0, 80);
-  }
-  if (/getConfluencePageDescendants/.test(toolName)) {
-    return `page ${toolInput.pageId ?? ""}`;
-  }
-  if (/createConfluencePage/.test(toolName)) {
-    return String(toolInput.title ?? "").slice(0, 80);
-  }
-  if (/updateConfluencePage/.test(toolName)) {
-    return toolInput.versionMessage
-      ? String(toolInput.versionMessage).slice(0, 80)
-      : `page ${toolInput.pageId ?? ""}`;
-  }
-  if (/getPagesInConfluenceSpace/.test(toolName)) {
-    return toolInput.title ? `"${toolInput.title}"` : `space ${toolInput.spaceId ?? ""}`;
-  }
-  if (/Atlassian[/_]+search$/.test(toolName)) {
-    return String(toolInput.query ?? "").slice(0, 80);
-  }
-  if (/Atlassian[/_]+fetch$/.test(toolName)) {
-    const id = String(toolInput.id ?? "");
-    // Extract the meaningful part from ARI
-    const match = id.match(/(issue|page)\/(\d+)/);
-    return match ? `${match[1]}/${match[2]}` : id.slice(0, 60);
-  }
-  // Context7
-  if (/resolve-library-id$/.test(toolName)) {
-    return String(toolInput.libraryName ?? toolInput.query ?? "").slice(0, 60);
-  }
-  if (/query-docs$/.test(toolName)) {
-    return String(toolInput.query ?? "").slice(0, 60);
-  }
-  // Computer-use calls carry a user-facing action title.
-  if (/^mcp__(?:harnss_cua|cua-driver)__.+$/i.test(toolName)
-    || /(?:^|[/_])(?:harnss_cua|cua-driver)(?:[/_]|$)/i.test(toolName)
-    || /^mcp__(?:node_repl|cua_repl|computer-use)__js$/i.test(toolName)) {
-    return String(toolInput.title ?? "").slice(0, 80);
-  }
-  return "";
-}
+export { hasMcpRenderer, getMcpCompactSummary } from "@/components/lib/mcp-tool-summary";
 
 /** Render MCP tool result with specialized view */
 export const McpToolContent = memo(function McpToolContent({ message }: { message: UIMessage }) {

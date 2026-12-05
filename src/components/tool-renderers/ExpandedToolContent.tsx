@@ -1,5 +1,10 @@
+import { lazy, Suspense } from "react";
 import type { UIMessage } from "@/types";
-import { McpToolContent, hasMcpRenderer } from "../McpToolContent";
+import { hasMcpRenderer } from "@/components/lib/mcp-tool-summary";
+
+const McpToolContent = lazy(() =>
+  import("../McpToolContent").then((mod) => ({ default: mod.McpToolContent })),
+);
 import { BashContent } from "./BashContent";
 import { WriteContent } from "./WriteContent";
 import { EditContent } from "./EditContent";
@@ -47,8 +52,11 @@ export function ExpandedToolContent({ message }: { message: UIMessage }) {
     default:
       // Check for specialized MCP tool renderers
       if (message.toolName && hasMcpRenderer(message.toolName)) {
-        const mcpResult = <McpToolContent message={message} />;
-        if (mcpResult) return mcpResult;
+        return (
+          <Suspense fallback={null}>
+            <McpToolContent message={message} />
+          </Suspense>
+        );
       }
       return <GenericContent message={message} />;
   }

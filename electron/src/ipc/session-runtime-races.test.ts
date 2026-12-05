@@ -9,6 +9,10 @@ import { AsyncChannel } from "../lib/async-channel";
 import * as claude from "./claude-sessions";
 import * as codex from "./codex-sessions";
 import * as acp from "./acp-sessions";
+import * as processStop from "@shared/lib/process-stop";
+import { safeSend } from "../lib/safe-send";
+import { beginUsageTurn, endUsageTurn } from "../lib/usage";
+import { WINDOWS_SHELL_INSTRUCTIONS } from "../lib/codex-shell-instructions";
 
 type Handler = (event: unknown, ...args: unknown[]) => unknown;
 const state = vi.hoisted(() => ({
@@ -16,6 +20,8 @@ const state = vi.hoisted(() => ({
   handlers: new Map<string, Handler>(),
   children: [] as ChildProcess[],
   requests: [] as string[],
+  rpcRequests: [] as Array<{ method: string; params: unknown }>,
+  authRequired: false,
   pause: "",
   getSDK: vi.fn(),
   claudeBinary: vi.fn<() => Promise<string>>(),
@@ -50,11 +56,24 @@ vi.mock("../lib/computer-use-runtime", () => ({
   withComputerUseMcpServer: (servers: unknown[] = []) => servers,
 }));
 vi.mock("../lib/memory/service", () => ({
-  withHindsightMcpServers: (servers: unknown[] = []) => servers, getHindsightCodexMcpOverrides: () => [],
-  registerMemorySession: vi.fn(), unregisterMemorySession: vi.fn(), beforeMemorySend: state.beforeSend,
+  withMemoryMcpServers: (servers: unknown[] = []) => servers, memoryMcpDefinition: () => null, isMemoryTool: () => false,
+  registerMemorySession: vi.fn(), unregisterMemorySession: vi.fn(), cancelMemoryTurn: vi.fn(), beforeMemorySend: state.beforeSend,
   observeClaudeEvent: vi.fn(), observeCodexNotification: vi.fn(), observeAcpUpdate: vi.fn(), completeMemoryTurn: vi.fn(),
 }));
+// Application bridge authentication/scope/approval behavior is covered by its
+// own tests; these fixtures isolate engine process and repository lifetimes.
+vi.mock("../lib/project-apps/agent-bridge", () => ({
+  registerProjectAppAgentSession: vi.fn(async () => {}), revokeProjectAppAgentSession: vi.fn(), cancelProjectAppAgentPermissions: vi.fn(),
+  withProjectAppMcpServer: (servers: unknown[] = []) => servers,
+  getProjectAppMcpServer: () => null, getProjectAppAgentProjectId: () => "project",
+}));
 vi.mock("../lib/usage", () => ({ beginUsageTurn: vi.fn(), endUsageTurn: vi.fn(), stopUsageSession: vi.fn() }));
+// Command launch has separate real native/shim/argument tests. These fixtures
+// exercise protocol lifecycle races without invoking a real installed agent.
+vi.mock("../lib/command-launch", async () => {
+  const childProcess = await import("child_process");
+  return { spawnExecutable: childProcess.spawn };
+});
 
 // Real stdio and process exit, with a local fixture speaking only the protocol
 // methods needed here. No installed agent, credentials, model or user data.
@@ -63,16 +82,19 @@ vi.mock("child_process", async (importOriginal) => {
   const fixture = `
     const readline = require('node:readline');
     const input = readline.createInterface({ input: process.stdin });
+    process.on('message', message => process.stdout.write(JSON.stringify(message) + '\\n'));
     input.on('line', line => {
       const message = JSON.parse(line);
       if (message.id === undefined || !message.method) return;
-      process.send({ method: message.method });
+      process.send({ method: message.method, params: message.params });
       if (message.method === process.env.PAUSED_METHOD) return;
       let result = {};
       if (message.method === 'initialize') result = { protocolVersion: 1, agentCapabilities: { loadSession: true } };
       if (message.method === 'thread/resume' || message.method === 'thread/start') result = { thread: { id: 'thread' } };
       if (message.method === 'model/list') result = { data: [], nextCursor: null };
-      if (message.method === 'account/read') result = { account: null, requiresOpenaiAuth: false };
+      if (message.method === 'config/read') result = { config: { developer_instructions: 'Fixture project rules' } };
+      if (message.method === 'turn/start') result = { turn: { id: 'turn' } };
+      if (message.method === 'account/read') result = { account: null, requiresOpenaiAuth: process.env.AUTH_REQUIRED === '1' };
       if (message.method === 'thread/goal/get') result = { goal: null };
       if (message.method === 'session/new') result = { sessionId: 'agent-thread' };
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
@@ -80,11 +102,14 @@ vi.mock("child_process", async (importOriginal) => {
   `;
   return { ...actual, spawn: () => {
     const child = actual.spawn(process.execPath, ["-e", fixture], {
-      stdio: ["pipe", "pipe", "pipe", "ipc"], env: { ...process.env, PAUSED_METHOD: state.pause },
+      stdio: ["pipe", "pipe", "pipe", "ipc"], env: { ...process.env, PAUSED_METHOD: state.pause, AUTH_REQUIRED: state.authRequired ? "1" : "" },
     });
     state.children.push(child);
     child.on("message", (message: unknown) => {
-      if (typeof message === "object" && message !== null && "method" in message && typeof message.method === "string") state.requests.push(message.method);
+      if (isRecord(message) && typeof message.method === "string") {
+        state.requests.push(message.method);
+        state.rpcRequests.push({ method: message.method, params: message.params });
+      }
     });
     return child;
   } };
@@ -136,6 +161,7 @@ async function remove() {
 beforeEach(async () => {
   state.root = await fs.mkdtemp(path.join(os.tmpdir(), "harnss-runtime-race-"));
   state.children = []; state.requests = []; state.pause = "";
+  state.rpcRequests = []; state.authRequired = false;
   state.getSDK.mockReset(); state.claudeBinary.mockReset(); state.codexBinary.mockReset();
   state.beforeSend.mockReset().mockImplementation(async (_id, text) => ({ text }));
   state.claudeBinary.mockResolvedValue("fixture"); state.codexBinary.mockResolvedValue("fixture");
@@ -151,6 +177,20 @@ afterEach(async () => {
 });
 
 describe("project deletion includes unsaved drafts", () => {
+  it.each(["codex", "acp"] as const)("awaits every %s runtime during application shutdown", async (engine) => {
+    await save(engine);
+    await resume(engine);
+    await ({ codex, acp })[engine].stopAll();
+    expect(state.children[0].exitCode !== null || state.children[0].signalCode !== null).toBe(true);
+  });
+
+  it("awaits Claude runtime cleanup during application shutdown", async () => {
+    await save("claude"); const fixture = sdkFixture(); state.getSDK.mockResolvedValue(fixture.query);
+    await invoke("claude:start", { resume: "old", source });
+    await claude.stopAll();
+    expect(claude.sessions.size).toBe(0);
+  });
+
   it("cancels Claude while loading the SDK before any draft snapshot exists", async () => {
     const sdk = deferred<ReturnType<typeof sdkFixture>["query"]>(); const fixture = sdkFixture();
     state.getSDK.mockReturnValue(sdk.promise);
@@ -176,7 +216,7 @@ describe("project deletion includes unsaved drafts", () => {
     await getSessionRepository().removeProject("project", async () => {});
     const result = await starting;
     expect(result.cancelled === true || typeof result.error === "string").toBe(true);
-    expect(state.children[0].signalCode).not.toBeNull();
+    expect(state.children[0].exitCode !== null || state.children[0].signalCode !== null).toBe(true);
     expect(state.requests).not.toContain(engine === "codex" ? "thread/start" : "session/new");
   });
 
@@ -189,7 +229,7 @@ describe("project deletion includes unsaved drafts", () => {
     await getSessionRepository().removeProject("project", async () => {}); memory.resolve({ text: "Input" });
     expect(await sending).toHaveProperty("error");
     expect(state.requests).not.toContain(engine === "codex" ? "turn/start" : "session/prompt");
-    expect(state.children[0].signalCode).not.toBeNull();
+    expect(state.children[0].exitCode !== null || state.children[0].signalCode !== null).toBe(true);
   });
 });
 
@@ -223,7 +263,7 @@ describe("deletion while an engine is being restored", () => {
     const restoring = resume(engine);
     await vi.waitFor(() => expect(state.requests).toContain("initialize"));
     await remove();
-    expect(state.children[0].signalCode).not.toBeNull();
+    expect(state.children[0].exitCode !== null || state.children[0].signalCode !== null).toBe(true);
     expect(await restoring).toHaveProperty("error");
     expect(state.requests).not.toContain(engine === "codex" ? "thread/resume" : "session/load");
     expect(await getSessionRepository().load("project", "old")).toBeNull();
@@ -235,7 +275,7 @@ describe("deletion while an engine is being restored", () => {
     expect(result.error).toBeUndefined();
     expect(result.sessionId).toEqual(expect.any(String));
     await remove();
-    expect(state.children[0].signalCode).not.toBeNull();
+    expect(state.children[0].exitCode !== null || state.children[0].signalCode !== null).toBe(true);
     expect(await getSessionRepository().list("project")).toEqual([]);
   });
 
@@ -257,7 +297,7 @@ describe("deletion while an engine is being restored", () => {
     await remove();
     const result = await starting;
     expect(result.cancelled === true || typeof result.error === "string").toBe(true);
-    expect(state.children[0].signalCode).not.toBeNull();
+    expect(state.children[0].exitCode !== null || state.children[0].signalCode !== null).toBe(true);
     expect(acp.acpSessions.size).toBe(0);
   });
 
@@ -276,7 +316,7 @@ describe("deletion while an engine is being restored", () => {
   it.each(["codex", "acp"] as const)("keeps the source after a %s stop failure without reactivating the cancelled runtime", async (engine) => {
     await save(engine);
     const result = await resume(engine);
-    const kill = vi.spyOn(state.children[0], "kill").mockReturnValue(false);
+    const kill = vi.spyOn(processStop, "stopProcessAndWait").mockRejectedValue(new Error("fixture stop failed"));
     try {
       await expect(remove()).rejects.toMatchObject({ code: "STOP_FAILED" });
       expect(await getSessionRepository().load("project", "old")).not.toBeNull();
@@ -337,5 +377,94 @@ describe("deletion while an engine is being restored", () => {
     expect(await invoke("claude:restart-session", { sessionId: started.sessionId })).toHaveProperty("error");
     expect(claude.sessions.get(started.sessionId)).toBe(original);
     expect(original?.stopping).not.toBe(true);
+  });
+});
+
+
+describe("Codex subagent notification routing", () => {
+  it("forwards normalized cards and keeps child turns out of root processing/interrupt state", async () => {
+    await save("codex");
+    const result = await resume("codex");
+    expect(result.error).toBeUndefined();
+    if (typeof result.sessionId !== "string") throw new Error("Missing runtime ID");
+    vi.mocked(safeSend).mockClear();
+    vi.mocked(beginUsageTurn).mockClear();
+    vi.mocked(endUsageTurn).mockClear();
+    const child = state.children[0];
+    child.send({ method: "turn/started", params: { threadId: "thread", turn: { id: "root-turn", status: "inProgress", items: [] } } });
+    const item = { type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", senderThreadId: "thread", prompt: "Inspect the renderer",
+      model: "worker-model", reasoningEffort: "high", receiverThreadIds: [], agentsStates: {}, status: "inProgress" };
+    child.send({ method: "item/started", params: { threadId: "thread", turnId: "root-turn", item } });
+    child.send({ method: "item/completed", params: { threadId: "thread", turnId: "root-turn", item: { ...item, status: "completed", receiverThreadIds: ["agent"],
+      agentsStates: { agent: { status: "running", message: null } } } } });
+    child.send({ method: "turn/started", params: { threadId: "agent", turn: { id: "child-turn", status: "inProgress", items: [] } } });
+    child.send({ method: "item/completed", params: { threadId: "agent", turnId: "child-turn", item: { type: "agentMessage", id: "reply", text: "Renderer inspected", phase: "final_answer" } } });
+    child.send({ method: "turn/completed", params: { threadId: "agent", turn: { id: "child-turn", status: "completed", items: [] } } });
+    child.send({ method: "item/agentMessage/delta", params: { threadId: "thread", turnId: "root-turn", itemId: "answer", delta: "Root is still running" } });
+    await vi.waitFor(() => expect(safeSend).toHaveBeenCalledWith(expect.any(Function), "codex:event", expect.objectContaining({
+      method: "item/agentMessage/delta", params: expect.objectContaining({ delta: "Root is still running" }),
+    })));
+    expect(safeSend).toHaveBeenCalledWith(expect.any(Function), "codex:event", expect.objectContaining({
+      method: "codex:subagent", params: expect.objectContaining({ call: expect.objectContaining({ requestedModel: "worker-model", prompt: "Inspect the renderer" }) }),
+    }));
+    expect(safeSend).toHaveBeenCalledWith(expect.any(Function), "codex:event", expect.objectContaining({
+      method: "codex:subagent", params: { call: null, agents: [expect.objectContaining({ status: "completed", message: "Renderer inspected" })] },
+    }));
+    expect(safeSend).not.toHaveBeenCalledWith(expect.any(Function), "codex:event", expect.objectContaining({
+      method: "turn/completed", params: expect.objectContaining({ threadId: "agent" }),
+    }));
+    const childKey = JSON.stringify(["child", "agent", "child-turn"]);
+    expect(beginUsageTurn).toHaveBeenCalledTimes(2);
+    expect(beginUsageTurn).toHaveBeenCalledWith(result.sessionId, "root-turn");
+    expect(beginUsageTurn).toHaveBeenCalledWith(result.sessionId, childKey);
+    expect(endUsageTurn).toHaveBeenCalledExactlyOnceWith(result.sessionId, childKey);
+    expect(endUsageTurn).not.toHaveBeenCalledWith(result.sessionId, "root-turn");
+    await invoke("codex:interrupt", result.sessionId);
+    await vi.waitFor(() => expect(state.requests).toContain("turn/interrupt"));
+    await codex.stopForDeletion(result.sessionId);
+  });
+});
+
+describe.skipIf(process.platform !== "win32")("Codex Windows encoding lifecycle", () => {
+  it.each(["new", "resume", "lazy"] as const)("adds UTF-8 rules for a %s thread without changing user input or plan instructions", async (flow) => {
+    state.authRequired = flow === "lazy";
+    if (flow === "resume") await save("codex");
+    const result = flow === "resume"
+      ? await resume("codex")
+      : await invoke("codex:start", { cwd: state.root });
+    expect(result.error).toBeUndefined();
+    if (flow === "lazy") expect(result.needsAuth).toBe(true);
+    const collaborationMode = { mode: "plan", settings: { model: "fixture", reasoning_effort: "medium", developer_instructions: null } };
+    expect(await invoke("codex:send", { sessionId: result.sessionId, text: "读取 CLAUDE.md", collaborationMode }))
+      .not.toHaveProperty("error");
+    await vi.waitFor(() => expect(state.requests).toContain("turn/start"));
+    const method = flow === "resume" ? "thread/resume" : "thread/start";
+    const thread = state.rpcRequests.find((request) => request.method === method);
+    expect(thread?.params).toMatchObject({ developerInstructions: `Fixture project rules\n\n${WINDOWS_SHELL_INSTRUCTIONS}` });
+    expect(state.rpcRequests).toContainEqual({ method: "config/read", params: { cwd: state.root, includeLayers: false } });
+    expect(state.rpcRequests.find((request) => request.method === "turn/start")?.params).toMatchObject({
+      input: [{ type: "text", text: "读取 CLAUDE.md" }], collaborationMode,
+    });
+  });
+
+  it("does not resume a deleted session after its instruction lookup settles", async () => {
+    await save("codex"); state.pause = "config/read";
+    const restoring = resume("codex");
+    await vi.waitFor(() => expect(state.requests).toContain("config/read"));
+    await remove();
+    expect(await restoring).toHaveProperty("error");
+    expect(state.requests).not.toContain("thread/resume");
+  });
+
+  it("does not lazily create a thread after its project is deleted during instruction lookup", async () => {
+    state.pause = "config/read"; state.authRequired = true;
+    const result = await invoke("codex:start", { cwd: state.root, memoryContext: { projectId: "project" } });
+    expect(result.needsAuth).toBe(true);
+    const sending = invoke("codex:send", { sessionId: result.sessionId, text: "read a file" });
+    await vi.waitFor(() => expect(state.requests).toContain("config/read"));
+    await getSessionRepository().removeProject("project", async () => {});
+    expect(await sending).toHaveProperty("error");
+    expect(state.requests).not.toContain("thread/start");
+    expect(state.requests).not.toContain("turn/start");
   });
 });

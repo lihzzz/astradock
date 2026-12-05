@@ -6,6 +6,7 @@ import {
   useCallback,
   useMemo,
   useEffect,
+  useLayoutEffect,
   memo,
   type KeyboardEvent,
 } from "react";
@@ -66,11 +67,14 @@ import { ContextGauge } from "./ContextGauge";
 import { AttachmentPreview } from "./AttachmentPreview";
 import { EnginePickerDropdown } from "./EnginePickerDropdown";
 import { EngineControls } from "./EngineControls";
+import { TransferSessionMenu } from "./TransferSessionMenu";
+import type { SessionTransferTarget } from "@/lib/session/session-transfer";
 import { MentionPicker } from "./MentionPicker";
 import { useMentionAutocomplete } from "./useMentionAutocomplete";
 import { CommandPicker } from "./CommandPicker";
 import { useCommandAutocomplete } from "./CommandPicker";
 import { InputHistoryDialog } from "./InputHistoryDialog";
+import { composerDrafts, getComposerDraftKey } from "@/lib/chat/composer-drafts";
 import { CollaborationGroupControl, CollaborationGroupStrip } from "./CollaborationGroupControl";
 import type { SessionCollaboration } from "@shared/types/collaboration";
 
@@ -83,11 +87,9 @@ export interface InputBarProps {
   isProcessing: boolean;
   model: string;
   claudeEffort: ClaudeEffort;
-  planMode: boolean;
   permissionMode: string;
   onModelChange: (model: string) => void;
   onClaudeModelEffortChange: (model: string, effort: ClaudeEffort) => void;
-  onPlanModeChange: (enabled: boolean) => void;
   onPermissionModeChange: (mode: string) => void;
   projectPath?: string;
   currentBranch?: string;
@@ -131,28 +133,45 @@ export interface InputBarProps {
   onRemoveGrabbedElement?: (id: string) => void;
   /** Open ACP Agents settings */
   onManageACPs?: () => void;
+  /** Hand the current session (exported as Markdown) to another engine/model. */
+  onTransferSession?: (target: SessionTransferTarget, objective?: string) => void;
+  /** Transfer in progress -- shows a spinner on the transfer button. */
+  transferBusy?: boolean;
+  /** Disable transfer (e.g. the session has no messages yet). */
+  transferDisabled?: boolean;
+  /** Cached Claude model catalog for the transfer target picker. */
+  transferClaudeModels?: ModelInfo[];
   /** User prompts sent in the current session, in chronological order. */
   inputHistory?: string[];
   /** Session identity used to reset keyboard history navigation when switching sessions. */
   inputHistorySessionId?: string | null;
+  /** One-shot ghost draft generated after the previous turn. */
+  predictionText?: string | null;
+  onPredictionAccepted?: () => void;
+  onPredictionDismissed?: () => void;
+  onDraftStateChange?: (hasDraft: boolean) => void;
   /** Group currently pulled into this conversation. */
   collaboration?: SessionCollaboration | null;
   /** Pull a group into this conversation, or detach it. */
   onCollaborationChange?: (next: SessionCollaboration | null) => void;
 }
 
-export const InputBar = memo(function InputBar({
+// Remount transient UI (history, autocomplete, dialogs and dictation) on session
+// changes. The editable document itself is retained in the session draft cache.
+export const InputBar = memo(function InputBar(props: InputBarProps) {
+  return <SessionInputBar key={getComposerDraftKey(props.inputHistorySessionId)} {...props} />;
+});
+
+const SessionInputBar = memo(function SessionInputBar({
   onSend,
   onClear,
   onStop,
   isProcessing,
   model,
   claudeEffort,
-  planMode,
   permissionMode,
   onModelChange,
   onClaudeModelEffortChange,
-  onPlanModeChange,
   onPermissionModeChange,
   projectPath,
   currentBranch,
@@ -179,8 +198,16 @@ export const InputBar = memo(function InputBar({
   grabbedElements,
   onRemoveGrabbedElement,
   onManageACPs,
+  onTransferSession,
+  transferBusy,
+  transferDisabled,
+  transferClaudeModels,
   inputHistory,
   inputHistorySessionId,
+  predictionText,
+  onPredictionAccepted,
+  onPredictionDismissed,
+  onDraftStateChange,
   collaboration,
   onCollaborationChange,
 }: InputBarProps) {
@@ -238,7 +265,39 @@ export const InputBar = memo(function InputBar({
     historyDraftRef.current = null;
   }, [inputHistoryLength, inputHistorySessionId]);
 
-  // ── Derived engine state ──
+  // Save and restore the editable document across session/pane changes.
+  const draftKey = getComposerDraftKey(inputHistorySessionId);
+  const attachmentsRef = useRef(attachments);
+  useLayoutEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
+
+  useLayoutEffect(() => {
+    const el = editableRef.current;
+    if (!el) return;
+    // Read at commit time: the previous pane may have just saved this draft
+    // while moving between single-pane and split layouts.
+    const draft = composerDrafts.get(draftKey);
+    el.innerHTML = draft?.html ?? "";
+    const restoredHasContent = draft?.hasContent ?? false;
+    hasContentRef.current = restoredHasContent;
+    setHasContent(restoredHasContent);
+    attachmentsRef.current = draft?.attachments ?? [];
+    setAttachments(attachmentsRef.current);
+
+    return () => {
+      composerDrafts.save(draftKey, {
+        html: el.innerHTML,
+        hasContent: hasContentRef.current,
+        attachments: attachmentsRef.current,
+      });
+    };
+  }, [draftKey]);
+
+  useEffect(() => {
+    onDraftStateChange?.(hasContent || attachments.length > 0);
+  }, [hasContent, attachments.length, onDraftStateChange]);
+
   const isACPAgent = selectedAgent != null && selectedAgent.engine === "acp";
   const isCodexAgent = selectedAgent != null && selectedAgent.engine === "codex";
   const showACPConfigOptions = isACPAgent && (acpConfigOptions?.length ?? 0) > 0;
@@ -258,6 +317,16 @@ export const InputBar = memo(function InputBar({
     };
     return registerQuickCaptureComposer(inputHistorySessionId, {
       focus,
+      insertDraft: (text) => {
+        const element = editableRef.current;
+        const state = captureStateRef.current;
+        if (!element?.isConnected || element.textContent?.trim() || element.querySelector('[data-mention-path]')
+          || state.attachments.length || state.grabbedElements?.length || state.isSending
+          || state.speech.isListening || state.speech.isTranscribing || isSessionFrozen(inputHistorySessionId)) return false;
+        element.textContent = text;
+        element.dispatchEvent(new Event("input", { bubbles: true }));
+        return true;
+      },
       hasDraft: () => {
         const state = captureStateRef.current;
         return !!editableRef.current?.textContent?.trim() || !!editableRef.current?.querySelector('[data-mention-path]')
@@ -330,23 +399,30 @@ export const InputBar = memo(function InputBar({
 
   const clearComposer = useCallback(
     (el: HTMLDivElement) => {
+      if (!el.isConnected) return;
       el.innerHTML = "";
       hasContentRef.current = false;
       setHasContent(false);
+      attachmentsRef.current = [];
       setAttachments([]);
+      composerDrafts.delete(draftKey);
+      onPredictionDismissed?.();
+      onDraftStateChange?.(false);
       historyIndexRef.current = inputHistoryRef.current.length;
       historyDraftRef.current = null;
       mention.closeMentions();
       command.setShowCommands(false);
     },
-    [mention.closeMentions, command.setShowCommands],
+    [command.setShowCommands, mention.closeMentions, onDraftStateChange, onPredictionDismissed, draftKey],
   );
 
   // ── Image attachments ──
 
   const addImageFiles = useCallback(async (files: FileList | globalThis.File[]) => {
+    const target = editableRef.current;
     const validFiles = Array.from(files).filter(isAcceptedImage);
     if (validFiles.length === 0) return;
+    onPredictionDismissed?.();
 
     const newAttachments: ImageAttachment[] = [];
     for (const file of validFiles) {
@@ -358,8 +434,9 @@ export const InputBar = memo(function InputBar({
         fileName: file.name,
       });
     }
+    if (!target?.isConnected) return;
     setAttachments((prev) => [...prev, ...newAttachments]);
-  }, []);
+  }, [onPredictionDismissed]);
 
   const removeAttachment = useCallback((id: string) => {
     setAttachments((prev) => prev.filter((a) => a.id !== id));
@@ -457,7 +534,7 @@ export const InputBar = memo(function InputBar({
         hasContext = true;
       }
 
-      if (isSessionFrozen(inputHistorySessionId ?? null)) return;
+      if (!el.isConnected || isSessionFrozen(inputHistorySessionId ?? null)) return;
       if (hasContext) {
         const contextBlock = contextParts.join("\n\n");
         const fullMessage = contextBlock
@@ -511,6 +588,7 @@ export const InputBar = memo(function InputBar({
           Array.from(deepMentionPaths),
         );
 
+        if (!el.isConnected) return;
         if (sizeInfo.estimatedTokens > 50_000) {
           setDeepFolderInfo(sizeInfo);
           setShowDeepFolderConfirm(true);
@@ -530,6 +608,7 @@ export const InputBar = memo(function InputBar({
       }
     }
 
+    if (!el.isConnected) return;
     await performSend(el, fullText, mentionPaths, deepMentionPaths, hasGrabs);
   }, [
     attachments,
@@ -569,10 +648,11 @@ export const InputBar = memo(function InputBar({
       const nextHasContent = hasMeaningfulText(text);
       hasContentRef.current = nextHasContent;
       setHasContent(nextHasContent);
+      onDraftStateChange?.(nextHasContent);
       mention.closeMentions();
       command.setShowCommands(false);
     },
-    [command.setShowCommands, mention.closeMentions],
+    [command.setShowCommands, mention.closeMentions, onDraftStateChange],
   );
 
   const isCaretAtBoundary = useCallback(
@@ -718,6 +798,24 @@ export const InputBar = memo(function InputBar({
       }
     }
 
+    // Picker navigation has priority over the ghost draft. Accepting a
+    // prediction only fills the composer; it never sends automatically.
+    if (
+      e.key === "Tab" &&
+      predictionText &&
+      !hasContentRef.current &&
+      attachments.length === 0 &&
+      !(grabbedElements?.length) &&
+      !isSending &&
+      !isProcessing &&
+      !isAwaitingAcpOptions
+    ) {
+      e.preventDefault();
+      setComposerText(predictionText);
+      onPredictionAccepted?.();
+      return;
+    }
+
     if (e.key === "ArrowUp" && navigateInputHistory("up")) {
       e.preventDefault();
       return;
@@ -747,6 +845,8 @@ export const InputBar = memo(function InputBar({
     (e: React.FormEvent<HTMLDivElement>) => {
       const el = editableRef.current;
       if (!el) return;
+
+      onPredictionDismissed?.();
 
       // Any direct edit starts a new draft for history navigation.
       historyIndexRef.current = inputHistoryRef.current.length;
@@ -789,6 +889,7 @@ export const InputBar = memo(function InputBar({
         hasContentRef.current = true;
         setHasContent(true);
       }
+      onDraftStateChange?.(hasContentRef.current);
 
       // Detect @ and / triggers
       const sel = window.getSelection();
@@ -807,13 +908,14 @@ export const InputBar = memo(function InputBar({
       // Slash command detection
       command.detectCommandTrigger(sanitizedText);
     },
-    [mention, command],
+    [command, mention, onDraftStateChange, onPredictionDismissed],
   );
 
   // ── Paste / drag-drop handlers ──
 
   const handlePaste = useCallback(
     (e: React.ClipboardEvent<HTMLDivElement>) => {
+      onPredictionDismissed?.();
       const items = e.clipboardData?.items;
       if (items) {
         const imageFiles: globalThis.File[] = [];
@@ -837,7 +939,7 @@ export const InputBar = memo(function InputBar({
       }
       insertTextAtCursor(editableRef.current, text);
     },
-    [addImageFiles],
+    [addImageFiles, onPredictionDismissed],
   );
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -900,6 +1002,18 @@ export const InputBar = memo(function InputBar({
       (!grabbedElements || grabbedElements.length === 0)) ||
       isSending);
 
+  const showPrediction = Boolean(
+    predictionText &&
+      !hasContent &&
+      attachments.length === 0 &&
+      !(grabbedElements?.length) &&
+      !isProcessing &&
+      !isSending &&
+      !isAwaitingAcpOptions &&
+      !mention.showMentions &&
+      !command.showCommands,
+  );
+
   return (
     <div data-usage-chat className={`mx-auto w-full px-4 pb-4 ${BOTTOM_CHAT_MAX_WIDTH_CLASS}`}>
       <input
@@ -961,7 +1075,16 @@ export const InputBar = memo(function InputBar({
           className="relative px-5 pt-4 pb-2.5"
           onClick={() => editableRef.current?.focus()}
         >
-          {!hasContent && (
+          {showPrediction && (
+            <div
+              className="pointer-events-none absolute inset-0 flex items-start gap-2 px-5 pt-4 pb-2.5 text-sm text-muted-foreground/55 select-none"
+              aria-hidden="true"
+            >
+              <span className="min-w-0 whitespace-pre-wrap wrap-break-word italic">{predictionText}</span>
+              <kbd className="mt-0.5 shrink-0 rounded border border-border/40 bg-muted/40 px-1.5 py-0.5 text-[10px] font-medium not-italic text-muted-foreground/70">Tab</kbd>
+            </div>
+          )}
+          {!hasContent && !showPrediction && (
             <div className="pointer-events-none absolute inset-0 flex items-start px-5 pt-4 pb-2.5 text-sm text-muted-foreground/35 select-none">
               {placeholderText}
             </div>
@@ -1148,11 +1271,23 @@ export const InputBar = memo(function InputBar({
               isProcessing={isProcessing}
               permissionMode={permissionMode}
               onPermissionModeChange={onPermissionModeChange}
-              planMode={planMode}
-              onPlanModeChange={onPlanModeChange}
               acpPermissionBehavior={acpPermissionBehavior}
               onAcpPermissionBehaviorChange={onAcpPermissionBehaviorChange}
             />
+
+            {onTransferSession && (
+              <TransferSessionMenu
+                agents={agents ?? []}
+                claudeModels={transferClaudeModels ?? []}
+                codexModels={codexModelData ?? []}
+                currentEngine={isACPAgent ? "acp" : isCodexAgent ? "codex" : "claude"}
+                currentAgentId={selectedAgent?.id ?? null}
+                currentModelId={selectedModelId}
+                disabled={transferDisabled || isProcessing}
+                busy={transferBusy}
+                onTransfer={onTransferSession}
+              />
+            )}
 
             {currentBranch && (
               <>

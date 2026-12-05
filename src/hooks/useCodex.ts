@@ -1,3 +1,4 @@
+import { snapshotStreamingMessages } from "@/lib/session/message-snapshot";
 /**
  * useCodex — renderer-side hook for Codex app-server sessions.
  *
@@ -9,21 +10,23 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { toast } from "sonner";
 import type { TodoItem, AppPermissionBehavior, ModelInfo, ImageAttachment, SessionInfo, BackgroundSessionSnapshot, SlashCommand, CodexSessionEvent, CodexServerRequest, CodexExitEvent, CodexTokenUsageNotification, CodexThreadGoal } from "@/types";
-import type { CollaborationMode } from "@/types/codex-protocol/CollaborationMode";
-import type { ItemStartedNotification } from "@/types/codex-protocol/v2/ItemStartedNotification";
-import type { ItemCompletedNotification } from "@/types/codex-protocol/v2/ItemCompletedNotification";
-import type { AgentMessageDeltaNotification } from "@/types/codex-protocol/v2/AgentMessageDeltaNotification";
-import type { ReasoningTextDeltaNotification } from "@/types/codex-protocol/v2/ReasoningTextDeltaNotification";
-import type { ReasoningSummaryTextDeltaNotification } from "@/types/codex-protocol/v2/ReasoningSummaryTextDeltaNotification";
-import type { CommandExecutionOutputDeltaNotification } from "@/types/codex-protocol/v2/CommandExecutionOutputDeltaNotification";
-import type { TurnCompletedNotification } from "@/types/codex-protocol/v2/TurnCompletedNotification";
-import type { TurnPlanUpdatedNotification } from "@/types/codex-protocol/v2/TurnPlanUpdatedNotification";
-import type { PlanDeltaNotification } from "@/types/codex-protocol/v2/PlanDeltaNotification";
-import type { AccountLoginCompletedNotification } from "@/types/codex-protocol/v2/AccountLoginCompletedNotification";
-import type { AccountUpdatedNotification } from "@/types/codex-protocol/v2/AccountUpdatedNotification";
+import type { CollaborationMode } from "@shared/types/codex-protocol/CollaborationMode";
+import type { ItemStartedNotification } from "@shared/types/codex-protocol/v2/ItemStartedNotification";
+import type { ItemCompletedNotification } from "@shared/types/codex-protocol/v2/ItemCompletedNotification";
+import type { AgentMessageDeltaNotification } from "@shared/types/codex-protocol/v2/AgentMessageDeltaNotification";
+import type { ReasoningTextDeltaNotification } from "@shared/types/codex-protocol/v2/ReasoningTextDeltaNotification";
+import type { ReasoningSummaryTextDeltaNotification } from "@shared/types/codex-protocol/v2/ReasoningSummaryTextDeltaNotification";
+import type { CommandExecutionOutputDeltaNotification } from "@shared/types/codex-protocol/v2/CommandExecutionOutputDeltaNotification";
+import type { TurnCompletedNotification } from "@shared/types/codex-protocol/v2/TurnCompletedNotification";
+import type { TurnPlanUpdatedNotification } from "@shared/types/codex-protocol/v2/TurnPlanUpdatedNotification";
+import type { PlanDeltaNotification } from "@shared/types/codex-protocol/v2/PlanDeltaNotification";
+import type { AccountLoginCompletedNotification } from "@shared/types/codex-protocol/v2/AccountLoginCompletedNotification";
+import type { AccountUpdatedNotification } from "@shared/types/codex-protocol/v2/AccountUpdatedNotification";
 import {
   CodexStreamingBuffer,
   codexItemToToolName,
+  codexItemMetadata,
+  settleCodexTools,
   codexItemToToolInput,
   codexItemToToolResult,
   codexPlanToTodos,
@@ -32,9 +35,10 @@ import {
 import { suppressNextSessionCompletion } from "@/lib/notification-utils";
 import { captureException } from "@/lib/analytics/analytics";
 import { createSystemMessage, createUserMessage, nextId } from "@/lib/message-factory";
-import { isRetryableUpstreamError } from "@/lib/session/retry";
+import { hasTurnProgress, isRetryableUpstreamError } from "@/lib/session/retry";
 import { useEngineBase } from "./useEngineBase";
 import { parseThreadGoal } from "@shared/lib/codex-goal";
+import { applyCodexSubagentUpdate, startsCodexAgentCard } from "@/lib/engine/codex-agent-cards";
 
 export interface CodexSendResult {
   ok: boolean;
@@ -168,8 +172,8 @@ export function useCodex({
   useEffect(() => {
     setTodoItems([]);
     setAuthRequired(false);
-    setCodexGoal(initialMeta?.codexGoal ?? null);
-    setCodexGoalSupported(initialMeta?.codexGoalSupported ?? null);
+    setCodexGoal((base.restoredStateRef.current ?? initialMeta)?.codexGoal ?? null);
+    setCodexGoalSupported((base.restoredStateRef.current ?? initialMeta)?.codexGoalSupported ?? null);
     setGoalError(null);
     setGoalLoading(false);
     cancelPendingFlush();
@@ -184,8 +188,9 @@ export function useCodex({
 
     // Rebuild Codex tool mappings from restored messages so completions
     // arriving after switch-back can find their tool_call messages
-    if (initialMessages) {
-      for (const msg of initialMessages) {
+    if (base.messagesRef.current) {
+      for (const msg of base.messagesRef.current) {
+        if (msg.role === "assistant" && msg.codexItemId) assistantItemMapRef.current.set(msg.codexItemId, msg.id);
         if (msg.role === "tool_call" && msg.id.startsWith("codex-tool-")) {
           const itemId = msg.id.replace("codex-tool-", "");
           itemMapRef.current.set(itemId, msg.id);
@@ -209,8 +214,8 @@ export function useCodex({
       }
 
       const latestPlanStreamMsg =
-        initialMessages.findLast((msg) => msg.id.startsWith("codex-plan-stream-")) ??
-        initialMessages.find((msg) => msg.id === "codex-plan-stream");
+        base.messagesRef.current.findLast((msg) => msg.id.startsWith("codex-plan-stream-")) ??
+        base.messagesRef.current.find((msg) => msg.id === "codex-plan-stream");
       const planInput = latestPlanStreamMsg?.toolInput as { plan?: string } | undefined;
       planTextRef.current = planInput?.plan ?? "";
     }
@@ -285,7 +290,7 @@ export function useCodex({
   }, []);
 
   const bindAssistantItem = useCallback((itemId: string): string => {
-    const msgId = ensureStreamingAssistantMessage();
+    const msgId = assistantItemMapRef.current.get(itemId) ?? ensureStreamingAssistantMessage();
     assistantItemMapRef.current.set(itemId, msgId);
     activeAssistantItemIdRef.current = itemId;
     rebindBufferToMessage(msgId);
@@ -327,10 +332,15 @@ export function useCodex({
     // Streaming activity means the upstream is back — clear the transient
     // reconnect status. (Not cleared by passive events like rate-limit updates,
     // so the indicator doesn't flicker while Codex core waits between retries.)
-    if (event.method.startsWith("item/") || event.method.startsWith("turn/")) {
+    if (event.method.startsWith("item/") || event.method.startsWith("turn/") || (event.method === "codex:subagent" && event.params.call)) {
       setReconnectMessage(null);
     }
     switch (event.method) {
+      case "codex:subagent":
+        if (startsCodexAgentCard(messagesRef.current, event.params)) finalizeStreamingAssistant();
+        setMessages((previous) => applyCodexSubagentUpdate(previous, event.params));
+        break;
+
       case "thread/goal/updated": {
         const goal = parseThreadGoal((event.params as { goal?: unknown } | undefined)?.goal);
         if (!goal) return;
@@ -441,8 +451,9 @@ export function useCodex({
           setAuthRequired(true);
         }
         setIsProcessing(false);
+        finalizeStreamingAssistant();
         setMessages((prev) => [
-          ...prev,
+          ...settleCodexTools(prev, errorParams.turnId, "failed"),
           createSystemMessage(errorText, true, isRetryableUpstreamError(errorText)),
         ]);
         break;
@@ -455,7 +466,11 @@ export function useCodex({
     const item = params.item;
 
     if (item.type === "agentMessage" || item.type === "reasoning") {
-      bindAssistantItem(item.id);
+      // Separate commentary/final answers while allowing reasoning to precede text.
+      if (bufferRef.current.getText() && activeAssistantItemIdRef.current !== item.id) finalizeStreamingAssistant();
+      const msgId = bindAssistantItem(item.id);
+      setMessages(prev => prev.map(message => message.id === msgId
+        ? { ...message, ...codexItemMetadata(item, params.turnId) } : message));
       return;
     }
 
@@ -478,6 +493,7 @@ export function useCodex({
           content: "",
           toolName,
           toolInput: codexItemToToolInput(item),
+          ...codexItemMetadata(item, params.turnId),
           timestamp: Date.now(),
         },
       ]);
@@ -501,6 +517,7 @@ export function useCodex({
             m.id === mappedMsgId
               ? {
                   ...m,
+                  ...codexItemMetadata(item, params.turnId, true),
                   content: finalText ?? bufferedTextForItem ?? m.content,
                   ...(m.thinking ? { thinkingComplete: true } : {}),
                   isStreaming: false,
@@ -515,6 +532,7 @@ export function useCodex({
             id: nextId("codex-msg"),
             role: "assistant",
             content: finalText,
+            ...codexItemMetadata(item, params.turnId, true),
             timestamp: Date.now(),
             isStreaming: false,
           },
@@ -610,37 +628,14 @@ export function useCodex({
     // itemMapRef was cleared after a session switch
     const msgId = itemMapRef.current.get(item.id) ?? `codex-tool-${item.id}`;
 
-    const toolResult = codexItemToToolResult(item);
-    const isError =
-      (item.type === "commandExecution" && (item.status === "failed" || item.status === "declined")) ||
-      (item.type === "fileChange" && (item.status === "failed" || item.status === "declined")) ||
-      (item.type === "mcpToolCall" && item.status === "failed");
-
-    setMessages((prev) =>
-      prev.map((m) =>
-        m.id === msgId
-          ? {
-              ...m,
-              toolInput: codexItemToToolInput(item),
-              toolResult: toolResult ?? m.toolResult,
-              toolError: isError || undefined,
-              // For command execution, also include accumulated output
-              ...(item.type === "commandExecution" && commandOutputRef.current.has(item.id)
-                ? {
-                    toolResult: {
-                      type: "text",
-                      stdout: commandOutputRef.current.get(item.id)! +
-                        (item.exitCode != null ? `\nExit code: ${item.exitCode}` : "") +
-                        (item.durationMs != null ? `\nDuration: ${item.durationMs}ms` : ""),
-                      ...(item.exitCode != null ? { exitCode: item.exitCode } : {}),
-                      ...(item.durationMs != null ? { durationMs: item.durationMs } : {}),
-                    },
-                  }
-                : {}),
-            }
-          : m,
-      ),
-    );
+    const metadata = codexItemMetadata(item, params.turnId, true);
+    setMessages(prev => prev.map(message => message.id === msgId ? {
+      ...message,
+      ...metadata,
+      toolInput: codexItemToToolInput(item),
+      toolResult: codexItemToToolResult(item, message.toolResult) ?? message.toolResult,
+      toolError: metadata.toolState?.status === "failed" || metadata.toolState?.status === "declined" || undefined,
+    } : message));
 
     itemMapRef.current.delete(item.id);
     commandOutputRef.current.delete(item.id);
@@ -719,12 +714,21 @@ export function useCodex({
 
     // Check for failed turn
     const { turn } = params;
-    if (turn.status === "failed") {
-      const msg = turn.error?.message || "Turn failed";
-      setMessages((prev) => [
-        ...prev,
-        createSystemMessage(msg, true, isRetryableUpstreamError(msg)),
-      ]);
+    if (turn.status !== "inProgress") {
+      setMessages((prev) => {
+        const settled = settleCodexTools(prev, turn.id, turn.status);
+        if (turn.status === "interrupted") {
+          const userIndex = settled.findLastIndex((message) => message.role === "user" && !message.isQueued);
+          return userIndex >= 0 && hasTurnProgress(settled, userIndex)
+            ? [...settled, createSystemMessage("Turn interrupted.", false, false, true)]
+            : settled;
+        }
+        if (turn.status === "failed") {
+          const msg = turn.error?.message || "Turn failed";
+          return [...settled, createSystemMessage(msg, true, isRetryableUpstreamError(msg))];
+        }
+        return settled;
+      });
     }
   }, [finalizeStreamingAssistant]);
 
@@ -870,16 +874,19 @@ export function useCodex({
   // ── Exit handling ──
   const handleExit = useCallback((data: CodexExitEvent) => {
     if (data._sessionId !== sessionIdRef.current) return;
+    const wasProcessing = base.isProcessingRef.current;
     setIsConnected(false);
     setIsProcessing(false);
     setReconnectMessage(null);
+    finalizeStreamingAssistant();
+    setMessages(prev => settleCodexTools(prev, null, "interrupted"));
     if (data.code !== 0 && data.code !== null) {
       setMessages((prev) => [
         ...prev,
         createSystemMessage(
           `Codex process exited with code ${data.code}`,
           true,
-          isRetryableUpstreamError(data.signal ?? `Codex process exited with code ${data.code}`),
+          wasProcessing && isRetryableUpstreamError(data.signal ?? `Codex process exited with code ${data.code}`),
         ),
       ]);
     }
@@ -1251,6 +1258,7 @@ export function useCodex({
   }, []);
 
   return {
+    getMessagesSnapshot: () => snapshotStreamingMessages(base.messagesRef.current, bufferRef.current.messageId, bufferRef.current.getText(), bufferRef.current.getThinking(), bufferRef.current.thinkingComplete),
     isReadyForSession: base.isReadyForSession,
     messages, setMessages,
     isProcessing, setIsProcessing,

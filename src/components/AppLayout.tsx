@@ -1,3 +1,4 @@
+import type { HandoffPreview } from "./HandoffPreviewDialog";
 import React, { lazy, Suspense, useCallback, useMemo, useRef, useEffect, useLayoutEffect, useState } from "react";
 import { LayoutGroup, motion } from "motion/react";
 import { PanelLeft } from "lucide-react";
@@ -5,8 +6,17 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useAppOrchestrator } from "@/hooks/useAppOrchestrator";
 import { useQuickCapture } from "@/hooks/app-layout/useQuickCapture";
-import { QuickCapturePanel } from "./QuickCapturePanel";
+import { useAppLaunchActions } from "@/hooks/app-layout/useAppLaunchActions";
+import { useTaskLaunchActions } from "@/hooks/app-layout/useTaskLaunchActions";
+import { ProjectAppAgentPermissions } from "./apps/ProjectAppAgentPermissions";
+const HandoffPreviewDialog = lazy(() =>
+  import("./HandoffPreviewDialog").then((m) => ({ default: m.HandoffPreviewDialog })),
+);
+const QuickCapturePanel = lazy(() =>
+  import("./QuickCapturePanel").then((m) => ({ default: m.QuickCapturePanel })),
+);
 import type { HistoryLocation } from "@shared/types/productivity";
+import type { WorkspaceBinding, ProjectAppSessionOrigin } from "@shared/types/workspace";
 import { useUsageActivity } from "@/hooks/useUsageActivity";
 import { useSpaceTheme } from "@/hooks/useSpaceTheme";
 import { useGlassTheme } from "@/hooks/useGlassTheme";
@@ -23,10 +33,12 @@ import {
   TOOL_PICKER_WIDTH_ISLAND,
   equalWidthFractions,
 } from "@/lib/layout/constants";
-import type { EngineId, HandoffPurpose, InstalledAgent } from "@/types";
+import type { ClaudeEffort, EngineId, HandoffPurpose, InstalledAgent } from "@/types";
 import { AppSidebar } from "./AppSidebar";
 import { ChatHeader } from "./ChatHeader";
-import { ChatSearchBar } from "./ChatSearchBar";
+const ChatSearchBar = lazy(() =>
+  import("./ChatSearchBar").then((m) => ({ default: m.ChatSearchBar })),
+);
 import { ChatView } from "./ChatView";
 import { BottomComposer } from "./BottomComposer";
 import { ToolPicker } from "./ToolPicker";
@@ -37,12 +49,19 @@ const WelcomeWizard = lazy(() =>
   import("./welcome/WelcomeWizard").then((m) => ({ default: m.WelcomeWizard })),
 );
 import { PanelDockPreview } from "./PanelDockPreview";
-import { FilePreviewOverlay } from "./FilePreviewOverlay";
+const FilePreviewOverlay = lazy(() =>
+  import("./FilePreviewOverlay").then((m) => ({ default: m.FilePreviewOverlay })),
+);
 const SettingsView = lazy(() =>
   import("./SettingsView").then((m) => ({ default: m.SettingsView })),
 );
-import { CodexAuthDialog } from "./CodexAuthDialog";
-import { ACPAuthDialog } from "./ACPAuthDialog";
+const ProjectAppsView = lazy(() => import("./apps/ProjectAppsView").then((m) => ({ default: m.ProjectAppsView })));
+const CodexAuthDialog = lazy(() =>
+  import("./CodexAuthDialog").then((m) => ({ default: m.CodexAuthDialog })),
+);
+const ACPAuthDialog = lazy(() =>
+  import("./ACPAuthDialog").then((m) => ({ default: m.ACPAuthDialog })),
+);
 import { isMac, isWindows } from "@/lib/utils";
 import { SplitHandle } from "./split/SplitHandle";
 import { SplitDropZone } from "./split/SplitDropZone";
@@ -86,15 +105,22 @@ import {
   isNearBottomDockZone,
 } from "@/lib/workspace/drag";
 import { AgentProvider, type AgentContextValue } from "./AgentContext";
-import { WorkflowCenter } from "./workflow/WorkflowCenter";
+const WorkflowCenter = lazy(() => import("./workflow/WorkflowCenter").then(module => ({ default: module.WorkflowCenter })));
 import { makeWorkflowId } from "@/lib/workflow/workflow-store";
 import {
   getInputHistory,
   loadPersistedInputHistory,
   mergeInputHistory,
 } from "@/lib/chat/input-history";
+import {
+  buildStructuredTransferPrompt,
+  buildTransferMarkdown,
+  type SessionTransferTarget,
+} from "@/lib/session/session-transfer";
+import { useI18n } from "@/lib/i18n";
 
 export function AppLayout() {
+  const { t } = useI18n();
   const o = useAppOrchestrator();
   const { managers, agentState, state, ui, actions } = o;
   const {
@@ -108,21 +134,20 @@ export function AppLayout() {
     hasProjects, isSpaceSwitching, showToolPicker, hasRightPanel,
     activeTodos, bgAgents, hasTodos, hasAgents, availableContextual,
     glassSupported, glassActive, macLiquidGlassSupported, liveMacBackgroundEffect, devFillEnabled,
-    draftSpaceId,
   } = state;
   const inputHistory = useMemo(
     () => mergeInputHistory(loadPersistedInputHistory(activeProjectPath), getInputHistory(manager.messages)),
     [activeProjectPath, manager.messages],
   );
   const {
-    showSettings, setShowSettings, scrollToMessageId, setScrollToMessageId, chatSearchOpen, setChatSearchOpen,
+    showSettings, setShowSettings, showApps, setShowApps, scrollToMessageId, setScrollToMessageId, chatSearchOpen, setChatSearchOpen,
   } = ui;
   const {
     handleToggleTool, handleToolReorder, handleNewChat, handleSend,
-    handleModelChange, handlePermissionModeChange, handlePlanModeChange,
+    handleModelChange, handlePermissionModeChange,
     handleClaudeModelEffortChange, handleAgentWorktreeChange, handleStop, handleSelectSession,
     handleSendQueuedNow, handleUnqueueMessage, handleCreateProject, handleImportCCSession,
-    handleStartCreateSpace, handleConfirmCreateSpace, handleCancelCreateSpace,
+    handleCreateSpace,
     handleUpdateSpace, handleDeleteSpace, handleMoveProjectToSpace, handleSeedDevExampleSpaceData,
   } = actions;
 
@@ -159,8 +184,18 @@ export function AppLayout() {
     handlePreviewFile,
     handleClosePreview,
   } = layoutUI;
+  const [filePreviewMounted, setFilePreviewMounted] = useState(false);
+  useEffect(() => {
+    if (previewFile?.path) setFilePreviewMounted(true);
+  }, [previewFile?.path]);
 
-  useUsageActivity(welcomeCompleted && !showSettings);
+  useUsageActivity(welcomeCompleted && !showSettings && !showApps);
+  const [addAppRequest, setAddAppRequest] = useState<{ projectId: string; requestId: string } | null>(null);
+  const appActions = useAppLaunchActions({
+    manager, projects: projectManager.projects, selectedAgent,
+    closeApps: () => setShowApps(false), selectSpace: spaceManager.setActiveSpaceId,
+    closeSplit: splitView.dismissSplitView,
+  });
 
   const [pendingSplitPaneSend, setPendingSplitPaneSend] = useState<{
     sessionId: string;
@@ -169,6 +204,11 @@ export function AppLayout() {
     displayText?: string;
   } | null>(null);
   const [workflowOpen, setWorkflowOpen] = useState(false);
+  const taskActions = useTaskLaunchActions({
+    manager, projects: projectManager.projects, agents,
+    closeWorkbench: () => { setWorkflowOpen(false); setShowApps(false); setShowSettings(false); },
+    selectSpace: spaceManager.setActiveSpaceId, closeSplit: splitView.dismissSplitView,
+  });
 
   const handleWorkflowHandoff = useCallback(async ({ targetEngine, prompt }: { targetEngine: EngineId; purpose: HandoffPurpose; prompt: string }) => {
     if (!activeProjectId || !manager.activeSession) throw new Error("Open a project session before handing off work");
@@ -191,6 +231,97 @@ export function AppLayout() {
     return { targetConversationId, targetSessionId: sendResult.sessionId };
   }, [activeProjectId, manager, settings.getModelForEngine, settings.permissionMode, settings.thinking]);
 
+  // ── Session transfer: export the live conversation as Markdown and hand it
+  // to a fresh session running the selected engine/model. ──
+  const [isTransferring, setIsTransferring] = useState(false);
+  const transferLock = useRef(false);
+  const [handoffPreview, setHandoffPreview] = useState<HandoffPreview | null>(null);
+  const handoffDecision = useRef<((accepted: boolean) => void) | null>(null);
+  const decideHandoff = useCallback((accepted: boolean) => { const resolve = handoffDecision.current; handoffDecision.current = null; setHandoffPreview(null); resolve?.(accepted); }, []);
+  useEffect(() => () => { handoffDecision.current?.(false); handoffDecision.current = null; }, []);
+  const lastTransfer = useRef<{ key: string; operationId: string; targetConversationId: string; created: boolean } | null>(null);
+  const handleTransferSession = useCallback(async (target: SessionTransferTarget, objective?: string) => {
+    if (transferLock.current) return;
+    const session = manager.activeSession;
+    const projectId = session?.projectId ?? activeProjectId;
+    const sourceMessages = manager.messages.filter((message) => !message.isQueued);
+    if (!session || !projectId) {
+      toast.error(t("transferFailed"), { description: t("workflowOpenSessionFirst") });
+      return;
+    }
+    if (sourceMessages.length === 0) {
+      toast.error(t("transferEmpty"));
+      return;
+    }
+    const sourceIdentity = manager.quickCaptureDraftIdentity();
+    const key = JSON.stringify([session.id,target.engine,target.agentId,target.model,objective,sourceMessages.at(-1)?.id]);
+    const transfer = lastTransfer.current?.key === key ? lastTransfer.current : { key, operationId: crypto.randomUUID(), targetConversationId: crypto.randomUUID(), created: false };
+    lastTransfer.current = transfer;
+    if (transfer.created) { toast.error("该交接已有目标会话，请在侧栏继续目标，不要重复创建。"); return; }
+    transferLock.current = true; setIsTransferring(true);
+    try {
+      const markdown = buildTransferMarkdown(
+        { ...session, lastMessageAt: session.lastMessageAt ?? session.createdAt },
+        sourceMessages,
+      );
+      const prepared = await window.claude.sessions.prepareHandoff({ operationId: transfer.operationId, projectId, sourceSessionId: session.id, sourceCwd: manager.sessionInfo?.cwd ?? session.workspaceBinding?.rootPath ?? activeProjectPath ?? "", objective: objective ?? "", targetEngine: target.engine, targetModel: target.model ?? "", markdown, messageCount: sourceMessages.length, lastMessageId: sourceMessages.at(-1)?.id ?? "" });
+      if (prepared.error) throw new Error(prepared.error);
+      if (!prepared.value) throw new Error("交接快照不可用");
+      const exported = prepared.value;
+      if (exported.packet.targetConversationId) throw new Error("该交接已有目标会话，不重复创建");
+      const accepted = await new Promise<boolean>(resolve => { handoffDecision.current = resolve; setHandoffPreview({ prepared: exported, permissionMode: session.permissionMode ?? "default", planMode: session.planMode ?? false }); });
+      if (!accepted) { lastTransfer.current = null; return; }
+      const prompt = buildStructuredTransferPrompt({ filePath: exported.filePath, packetPath: exported.packetPath, objective: objective ?? "" });
+      const messageCount = sourceMessages.length;
+      const targetAgent = target.agentId
+        ? agents.find((agent) => agent.id === target.agentId) ?? null
+        : agents.find((agent) => agent.engine === target.engine) ?? null;
+      await manager.createSession(projectId, {
+        engine: target.engine,
+        agentId: target.agentId ?? targetAgent?.id ?? (target.engine === "claude" ? "claude-code" : undefined),
+        cachedConfigOptions: target.cachedConfigOptions ?? targetAgent?.cachedConfigOptions,
+        model: target.model ?? (settings.getModelForEngine(target.engine) || undefined),
+        conversationId: transfer.targetConversationId,
+        workspaceBinding: exported.packet.workspace,
+        permissionMode: session.permissionMode ?? "default",
+        planMode: session.planMode ?? false,
+        thinkingEnabled: settings.thinking,
+        effort:
+          target.engine === "claude"
+            ? ((target.effort as ClaudeEffort | undefined) ?? settings.claudeEffort)
+            : undefined,
+      }, { beforeActivate: () => { if (manager.quickCaptureDraftIdentity() !== sourceIdentity) throw new Error("来源会话已切换，交接未启动"); } });
+      transfer.created = true;
+      const created = await window.claude.sessions.handoffState({ operationId: transfer.operationId, state: "target_created", targetConversationId: transfer.targetConversationId });
+      if (created.error) throw new Error(created.error);
+      // Codex reads the effort at send time from the current store value --
+      // point it at the requested level before the first message goes out.
+      if (target.engine === "codex" && target.effort) {
+        manager.setCodexEffort(target.effort);
+      }
+      const transferSummary = t("transferDisplayText")
+        .replace("{{title}}", session.title)
+        .replace("{{count}}", String(messageCount))
+        .replace("{{target}}", target.label);
+      const displayText = objective?.trim() ? `${transferSummary}\n\n${objective.trim()}` : transferSummary;
+      if (!manager.ownsQuickCaptureDraft({ projectId, agentId: target.agentId ?? targetAgent?.id ?? "claude-code" }, transfer.targetConversationId)) throw new Error("目标会话已切换，未发送交接内容");
+      const result = await manager.send(prompt, undefined, displayText);
+      if (!result?.sessionId) {
+        throw new Error(result?.error ?? "Target session did not start.");
+      }
+      const delivered = await window.claude.sessions.handoffState({ operationId: transfer.operationId, state: "dispatch_confirmed", targetConversationId: transfer.targetConversationId });
+      if (delivered.error) throw new Error(delivered.error);
+      toast.success(t("transferStarted").replace("{{target}}", target.label));
+    } catch (error) {
+      if (transfer.created) await window.claude.sessions.handoffState({ operationId: transfer.operationId, state: "dispatch_unknown", targetConversationId: transfer.targetConversationId }).catch(() => undefined);
+      toast.error(t("transferFailed"), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      transferLock.current = false; setIsTransferring(false);
+    }
+  }, [activeProjectId, activeProjectPath, agents, manager, settings, t]);
+
 
   // Wrap handleSend to clear grabbed elements after sending
   const wrappedHandleSend = useCallback(
@@ -203,10 +334,11 @@ export function AppLayout() {
 
   const handleOpenNewChat = useCallback(
     async (projectId: string) => {
+      setShowApps(false);
       splitView.dismissSplitView();
       await handleNewChat(projectId);
     },
-    [handleNewChat, splitView.dismissSplitView],
+    [handleNewChat, splitView.dismissSplitView, setShowApps],
   );
 
   const handleComposerClear = useCallback(
@@ -221,10 +353,11 @@ export function AppLayout() {
 
   const handleSidebarSelectSession = useCallback(
     (sessionId: string) => {
+      setShowApps(false);
       splitView.dismissSplitView();
       handleSelectSession(sessionId);
     },
-    [handleSelectSession, splitView.dismissSplitView],
+    [handleSelectSession, splitView.dismissSplitView, setShowApps],
   );
 
 
@@ -334,13 +467,16 @@ export function AppLayout() {
   );
 
   const createSplitPaneDraftSession = useCallback(
-    async (replacedSessionId: string, projectId: string, agent: InstalledAgent | null) => {
+    async (replacedSessionId: string, projectId: string, agent: InstalledAgent | null, context?: { workspaceBinding?: WorkspaceBinding; origin?: ProjectAppSessionOrigin }) => {
       const wantedEngine = agent?.engine ?? "claude";
       const wantedModel = settings.getModelForEngine(wantedEngine) || undefined;
+      const replaced = manager.sessions.find((session) => session.id === replacedSessionId);
       await manager.createSession(projectId, {
+        workspaceBinding: context?.workspaceBinding ?? replaced?.workspaceBinding,
+        origin: context?.origin ?? replaced?.origin,
         model: wantedModel,
         permissionMode: settings.permissionMode,
-        planMode: settings.planMode,
+        planMode: false,
         thinkingEnabled: settings.thinking,
         effort: wantedEngine === "claude" ? settings.claudeEffort : undefined,
         engine: wantedEngine,
@@ -350,7 +486,7 @@ export function AppLayout() {
       splitView.replaceSessionId(replacedSessionId, DRAFT_ID);
       splitView.setFocusedSession(DRAFT_ID);
     },
-    [manager.createSession, settings, splitView],
+    [manager.createSession, manager.sessions, settings, splitView],
   );
 
   // ── Drag-and-drop from sidebar ──
@@ -735,9 +871,10 @@ export function AppLayout() {
     if (!response.ok) throw new Error(response.error.message);
     splitView.dismissSplitView();
     setShowSettings(false);
+    setShowApps(false);
     await manager.switchSession(response.value.runtimeSessionId, response.value);
     setPendingHistoryLocation(response.value);
-  }, [manager.switchSession, splitView.dismissSplitView, setShowSettings]);
+  }, [manager.switchSession, splitView.dismissSplitView, setShowSettings, setShowApps]);
   useEffect(() => {
     if (!pendingHistoryLocation || manager.activeSessionId !== pendingHistoryLocation.runtimeSessionId) return;
     if (pendingHistoryLocation.messageId === null) { setPendingHistoryLocation(null); return; }
@@ -880,13 +1017,11 @@ export function AppLayout() {
     settings: {
       getModelForEngine: settings.getModelForEngine,
       permissionMode: settings.permissionMode,
-      planMode: settings.planMode,
       claudeEffort: settings.claudeEffort,
       acpPermissionBehavior: settings.acpPermissionBehavior,
     },
     handleModelChange,
     handleClaudeModelEffortChange,
-    handlePlanModeChange,
     handlePermissionModeChange,
     handleAgentChange,
     handleStop,
@@ -895,7 +1030,6 @@ export function AppLayout() {
     manager: {
       setSessionModel: manager.setSessionModel,
       setSessionClaudeModelAndEffort: manager.setSessionClaudeModelAndEffort,
-      setSessionPlanMode: manager.setSessionPlanMode,
       setSessionPermissionMode: manager.setSessionPermissionMode,
       setCodexEffort: manager.setCodexEffort,
       codexEffort: manager.codexEffort,
@@ -926,7 +1060,7 @@ export function AppLayout() {
     queueSplitPaneSendAfterSwitch,
   }), [
     agents, selectedAgent, settings, manager, splitView.setFocusedSession,
-    handleModelChange, handleClaudeModelEffortChange, handlePlanModeChange,
+    handleModelChange, handleClaudeModelEffortChange,
     handlePermissionModeChange, handleAgentChange, handleStop,
     handleComposerClear, wrappedHandleSend,
     createSplitPaneDraftSession, queueSplitPaneSendAfterSwitch,
@@ -1055,13 +1189,14 @@ export function AppLayout() {
     manager, focusedId: splitView.enabled ? (splitView.focusedSessionId ?? manager.activeSessionId) : manager.activeSessionId,
     projectId: activeProjectId ?? null, selectedAgent, projects: projectManager.projects, agents,
     blocked: !welcomeCompleted || showCodexAuthDialog || showAcpAuthDialog || !!manager.pendingPermission,
-    activate: () => setShowSettings(false), selectAgent: o.agentState.setSelectedAgent,
+    activate: () => { setShowSettings(false); setShowApps(false); }, selectAgent: o.agentState.setSelectedAgent,
     selectSpace: spaceManager.setActiveSpaceId, closeSplit: splitView.dismissSplitView,
   });
 
   return (
     <ThemeProvider value={resolvedTheme}>
     <AgentProvider value={agentContextValue}>
+    <ProjectAppAgentPermissions />
     <div
       className={`relative flex h-screen overflow-hidden bg-sidebar text-foreground${settings.islandLayout ? "" : " no-islands"}${settings.islandShine ? "" : " no-island-shine"}`}
       style={islandLayoutVars}
@@ -1089,7 +1224,6 @@ export function AppLayout() {
           activeSessionId: manager.activeSessionId,
           foldersByProject: o.foldersByProject,
           organizeByChatBranch: settings.organizeByChatBranch,
-          draftSpaceId,
         }}
         projectActions={{
           onNewChat: handleOpenNewChat,
@@ -1105,6 +1239,11 @@ export function AppLayout() {
           onCreateFolder: o.handleCreateFolder,
           onSetOrganizeByChatBranch: settings.setOrganizeByChatBranch,
           onOpenWorkflow: () => setWorkflowOpen(true),
+          onOpenApps: (projectId) => {
+            setWorkflowOpen(false);
+            setAddAppRequest(projectId ? { projectId, requestId: crypto.randomUUID() } : null);
+            setShowApps(true);
+          },
         }}
         spaceState={{
           spaces: spaceManager.spaces,
@@ -1112,12 +1251,10 @@ export function AppLayout() {
         }}
         spaceActions={{
           onSelectSpace: spaceManager.setActiveSpaceId,
-          onStartCreateSpace: handleStartCreateSpace,
+          onCreateSpace: handleCreateSpace,
           onUpdateSpace: handleUpdateSpace,
           onDeleteSpace: handleDeleteSpace,
           onOpenSettings: () => setShowSettings("general"),
-          onConfirmCreateSpace: handleConfirmCreateSpace,
-          onCancelCreateSpace: handleCancelCreateSpace,
         }}
         sessionActions={{
           onSelectSession: handleSidebarSelectSession,
@@ -1137,7 +1274,9 @@ export function AppLayout() {
       />
 
       {workflowOpen && (
+        <Suspense fallback={null}>
         <WorkflowCenter
+          taskActions={{ agents, onPrepareDraft: taskActions.prepareDraft, onOpenConversation: taskActions.openConversation }}
           sessions={manager.sessions}
           projects={projectManager.projects}
           activeSessionId={manager.activeSessionId}
@@ -1146,9 +1285,24 @@ export function AppLayout() {
           onClose={() => setWorkflowOpen(false)}
           onHandoff={handleWorkflowHandoff}
         />
+        </Suspense>
       )}
 
       <div ref={contentRef} className={`flex min-w-0 flex-1 flex-col ${settings.islandLayout ? "m-[var(--island-gap)]" : sidebar.isOpen ? "flat-divider-s" : ""} ${isResizing ? "select-none" : ""}`}>
+        {showApps && (
+          <Suspense fallback={<div className="p-6 text-muted-foreground" role="status">…</div>}>
+            <ProjectAppsView
+              projects={projectManager.projects}
+              spaces={spaceManager.spaces}
+              activeSpaceId={spaceManager.activeSpaceId}
+              addProjectRequest={addAppRequest}
+              onClose={() => setShowApps(false)}
+              onContinue={appActions.continueApp}
+              onOpenSession={appActions.openAppSession}
+              onAddProject={() => projectManager.createProject(spaceManager.activeSpaceId)}
+            />
+          </Suspense>
+        )}
         {showSettings && (
           <Suspense fallback={null}>
           <SettingsView
@@ -1177,7 +1331,7 @@ export function AppLayout() {
         )}
         {/* Keep chat area mounted (hidden) when settings is open to avoid
             destroying/recreating the entire ChatView DOM tree on toggle */}
-        <div className={showSettings ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
+        <div className={showSettings || showApps ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
         {/* ── Top row: Split View OR (Chat | Right Panel | Tools Column | ToolPicker) ── */}
         <div
           ref={(element) => {
@@ -1339,6 +1493,7 @@ export function AppLayout() {
                             devFillEnabled={devFillEnabled}
                             handleSeedDevExampleSpaceData={handleSeedDevExampleSpaceData}
                             seedDevExampleConversation={manager.seedDevExampleConversation}
+                            onImportAcpSession={manager.importAcpSession}
                             grabbedElements={grabbedElements}
                             handleRemoveGrabbedElement={handleRemoveGrabbedElement}
                             lockedEngine={lockedEngine}
@@ -1549,12 +1704,13 @@ export function AppLayout() {
                   isProcessing={manager.isProcessing}
                   model={activePaneCtrl?.paneHeaderModel}
                   sessionId={manager.sessionInfo?.sessionId}
+                  chatSessionId={manager.activeSession?.id ?? null}
                   totalCost={manager.totalCost}
                   title={manager.activeSession?.title}
                   titleGenerating={manager.activeSession?.titleGenerating}
-                  planMode={activePaneCtrl?.panePlanMode ?? settings.planMode}
                   permissionMode={activePaneCtrl?.panePermissionMode}
                   acpPermissionBehavior={manager.activeSession?.engine === "acp" ? settings.acpPermissionBehavior : undefined}
+                  onImportAcpSession={manager.activeSession?.engine === "acp" ? manager.importAcpSession : undefined}
                   onToggleSidebar={sidebar.toggle}
                   showDevFill={devFillEnabled}
                   onSeedDevExampleConversation={manager.seedDevExampleConversation}
@@ -1571,13 +1727,16 @@ export function AppLayout() {
                 />
               </div>
               {chatSearchOpen && (
-                <ChatSearchBar
-                  messages={manager.messages}
-                  onNavigate={setScrollToMessageId}
-                  onClose={() => setChatSearchOpen(false)}
-                />
+                <Suspense fallback={null}>
+                  <ChatSearchBar
+                    messages={manager.messages}
+                    onNavigate={setScrollToMessageId}
+                    onClose={() => setChatSearchOpen(false)}
+                  />
+                </Suspense>
               )}
               <ChatView
+                cwd={manager.sessionInfo?.cwd ?? activeProjectPath}
                 spaceId={spaceManager.activeSpaceId}
                 messages={manager.messages}
                 isProcessing={manager.isProcessing}
@@ -1615,11 +1774,9 @@ export function AppLayout() {
                   queuedCount={manager.queuedCount}
                   model={activePaneCtrl?.paneModel ?? settings.model}
                   claudeEffort={activePaneCtrl?.paneClaudeEffort ?? settings.claudeEffort}
-                  planMode={activePaneCtrl?.panePlanMode ?? settings.planMode}
                   permissionMode={activePaneCtrl?.panePermissionMode ?? (manager.sessionInfo?.permissionMode ?? settings.permissionMode)}
                   onModelChange={activePaneCtrl?.handlePaneModelChange ?? handleModelChange}
                   onClaudeModelEffortChange={activePaneCtrl?.handlePaneClaudeModelEffortChange ?? handleClaudeModelEffortChange}
-                  onPlanModeChange={activePaneCtrl?.handlePanePlanModeChange ?? handlePlanModeChange}
                   onPermissionModeChange={activePaneCtrl?.handlePanePermissionModeChange ?? handlePermissionModeChange}
                   projectPath={activeProjectPath}
                   currentBranch={currentBranch}
@@ -1650,6 +1807,18 @@ export function AppLayout() {
                   onManageACPs={() => setShowSettings("agents")}
                   inputHistory={inputHistory}
                   inputHistorySessionId={manager.activeSessionId}
+                  onTransferSession={handleTransferSession}
+                  transferBusy={isTransferring}
+                  transferDisabled={manager.messages.length === 0}
+                  transferClaudeModels={manager.cachedClaudeModels}
+                  predictionContext={{
+                    sessionId: manager.activeSessionId,
+                    engine: manager.activeEngine,
+                    model: manager.sessionInfo?.model ?? activePaneCtrl?.paneModel ?? settings.model,
+                    cwd: manager.sessionInfo?.cwd ?? activeProjectPath,
+                    messages: manager.messages,
+                    active: true,
+                  }}
                   collaboration={manager.collaboration}
                   onCollaborationChange={(next) => manager.setSessionCollaboration(manager.activeSessionId, next)}
                 />
@@ -1848,31 +2017,48 @@ export function AppLayout() {
         )}
         </div>{/* end showSettings wrapper */}
       </div>
-      {quickCapture.request && <QuickCapturePanel key={quickCapture.request.requestId} request={quickCapture.request}
-        projects={projectManager.projects} agents={agents} onContinue={quickCapture.resume} onDismiss={quickCapture.dismiss}
-        onCreateProject={handleCreateProject} onOpenSettings={() => setShowSettings("engines")} />}
+      {quickCapture.request && (
+        <Suspense fallback={null}>
+          <QuickCapturePanel key={quickCapture.request.requestId} request={quickCapture.request}
+            projects={projectManager.projects} agents={agents} onContinue={quickCapture.resume} onDismiss={quickCapture.dismiss}
+            onCreateProject={handleCreateProject} onOpenSettings={() => setShowSettings("engines")} />
+        </Suspense>
+      )}
       {showCodexAuthDialog && (
-        <CodexAuthDialog
-          sessionId={manager.activeSessionId!}
-          onComplete={() => manager.clearCodexAuthRequired()}
-          onCancel={() => manager.clearCodexAuthRequired()}
-        />
+        <Suspense fallback={null}>
+          <CodexAuthDialog
+            sessionId={manager.activeSessionId!}
+            onComplete={() => manager.clearCodexAuthRequired()}
+            onCancel={() => manager.clearCodexAuthRequired()}
+          />
+        </Suspense>
       )}
       {showAcpAuthDialog && (
-        <ACPAuthDialog
-          sessionId={manager.acpAuthSessionId!}
-          agentId={manager.acpAuthAgentId}
-          agentName={acpAuthAgentName}
-          authMethods={manager.acpAuthMethods}
-          onComplete={(result) => manager.completeAcpAuth(result)}
-          onCancel={manager.cancelAcpAuth}
-        />
+        <Suspense fallback={null}>
+          <ACPAuthDialog
+            sessionId={manager.acpAuthSessionId!}
+            agentId={manager.acpAuthAgentId}
+            agentName={acpAuthAgentName}
+            authMethods={manager.acpAuthMethods}
+            onComplete={(result) => manager.completeAcpAuth(result)}
+            onCancel={manager.cancelAcpAuth}
+          />
+        </Suspense>
       )}
-      <FilePreviewOverlay
-        filePath={previewFile?.path ?? null}
-        sourceRect={previewFile?.sourceRect ?? null}
-        onClose={handleClosePreview}
-      />
+      {handoffPreview && (
+        <Suspense fallback={null}>
+          <HandoffPreviewDialog preview={handoffPreview} onDecision={decideHandoff} />
+        </Suspense>
+      )}
+      {filePreviewMounted && (
+        <Suspense fallback={null}>
+          <FilePreviewOverlay
+            filePath={previewFile?.path ?? null}
+            sourceRect={previewFile?.sourceRect ?? null}
+            onClose={handleClosePreview}
+          />
+        </Suspense>
+      )}
       {/* Welcome wizard — full-screen overlay on first run */}
       {!welcomeCompleted && (
         <Suspense fallback={null}>
