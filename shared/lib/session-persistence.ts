@@ -3,12 +3,15 @@
  */
 
 import { parseThreadGoal } from "./codex-goal";
+import { parseSessionCollaboration } from "./collaboration";
+import type { SessionCollaboration } from "../types/collaboration";
 import type { ProjectAppSessionOrigin, WorkspaceBinding } from "../types/workspace";
 
 export interface SessionMetadataPatch {
   title?: string; model?: string; effort?: string; permissionMode?: string; planMode?: boolean;
   archived?: boolean; pinned?: boolean; folderId?: string | null; branch?: string | null;
   codexGoal?: import("../types/codex-protocol/v2/ThreadGoal").ThreadGoal | null;
+  collaboration?: SessionCollaboration | null;
 }
 
 export interface SessionMeta {
@@ -42,6 +45,8 @@ export interface SessionMeta {
   /** ACP-side session ID used to restore the agent conversation. */
   agentSessionId?: string;
   codexGoal?: import("../types/codex-protocol/v2/ThreadGoal").ThreadGoal | null;
+  /** Collaboration group attached to this conversation, if any. */
+  collaboration?: SessionCollaboration | null;
 }
 
 /**
@@ -88,6 +93,7 @@ export function extractSessionMeta(data: Record<string, unknown>, lastMessageAt:
     codexGoal: data.codexGoal === null || data.codexGoal === undefined
       ? null
       : parseThreadGoal(data.codexGoal),
+    collaboration: parseSessionCollaboration(data.collaboration),
   };
 }
 

@@ -75,6 +75,8 @@ import { CommandPicker } from "./CommandPicker";
 import { useCommandAutocomplete } from "./CommandPicker";
 import { InputHistoryDialog } from "./InputHistoryDialog";
 import { composerDrafts, getComposerDraftKey } from "@/lib/chat/composer-drafts";
+import { CollaborationGroupControl, CollaborationGroupStrip } from "./CollaborationGroupControl";
+import type { SessionCollaboration } from "@shared/types/collaboration";
 
 const EMPTY_INPUT_HISTORY: string[] = [];
 
@@ -148,6 +150,10 @@ export interface InputBarProps {
   onPredictionAccepted?: () => void;
   onPredictionDismissed?: () => void;
   onDraftStateChange?: (hasDraft: boolean) => void;
+  /** Group currently pulled into this conversation. */
+  collaboration?: SessionCollaboration | null;
+  /** Pull a group into this conversation, or detach it. */
+  onCollaborationChange?: (next: SessionCollaboration | null) => void;
 }
 
 // Remount transient UI (history, autocomplete, dialogs and dictation) on session
@@ -202,6 +208,8 @@ const SessionInputBar = memo(function SessionInputBar({
   onPredictionAccepted,
   onPredictionDismissed,
   onDraftStateChange,
+  collaboration,
+  onCollaborationChange,
 }: InputBarProps) {
   const { t } = useI18n();
   // ── Core state ──
@@ -1104,6 +1112,14 @@ const SessionInputBar = memo(function SessionInputBar({
         </div>
 
         {/* Attachment & grabbed element previews */}
+        {onCollaborationChange && (
+          <CollaborationGroupStrip
+            sessionId={inputHistorySessionId ?? null}
+            collaboration={collaboration ?? null}
+            onCollaborationChange={onCollaborationChange}
+          />
+        )}
+
         <AttachmentPreview
           attachments={attachments}
           onRemoveAttachment={removeAttachment}
@@ -1205,6 +1221,15 @@ const SessionInputBar = memo(function SessionInputBar({
               className="mx-0.5 h-3.5 w-px shrink-0 bg-border/20"
               aria-hidden="true"
             />
+
+            {onCollaborationChange && (
+              <CollaborationGroupControl
+                sessionId={inputHistorySessionId ?? null}
+                agents={agents ?? []}
+                collaboration={collaboration ?? null}
+                onCollaborationChange={onCollaborationChange}
+              />
+            )}
 
             {/* Engine picker */}
             <EnginePickerDropdown

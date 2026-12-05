@@ -1049,6 +1049,9 @@ export function AppLayout() {
       acpConfigOptionsLoading: manager.acpConfigOptionsLoading,
       setACPConfig: manager.setACPConfig,
       retryLastMessage: manager.retryLastMessage,
+      prepareCollaboration: manager.prepareCollaboration,
+      launchCollaboration: manager.launchCollaboration,
+      getSessionCwd: manager.getSessionCwd,
     },
     splitView: {
       setFocusedSession: splitView.setFocusedSession,
@@ -1510,6 +1513,8 @@ export function AppLayout() {
                             bgAgents={bgAgents}
                             getPreviewPaneMetrics={getPreviewPaneMetrics}
                             onManageACPs={() => setShowSettings("agents")}
+                            draftCollaboration={manager.isDraft ? manager.collaboration : null}
+                            onSessionCollaborationChange={manager.setSessionCollaboration}
                           />
                         )}
 
@@ -1814,6 +1819,8 @@ export function AppLayout() {
                     messages: manager.messages,
                     active: true,
                   }}
+                  collaboration={manager.collaboration}
+                  onCollaborationChange={(next) => manager.setSessionCollaboration(manager.activeSessionId, next)}
                 />
               </div>
               </>
