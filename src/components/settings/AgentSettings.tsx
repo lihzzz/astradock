@@ -1,4 +1,4 @@
-import { memo, useState, useCallback } from "react";
+import { lazy, memo, Suspense, useState, useCallback } from "react";
 import {
   Bot,
   Plus,
@@ -29,7 +29,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { IconPicker } from "@/components/IconPicker";
+const IconPicker = lazy(() => import("@/components/IconPicker").then((m) => ({ default: m.IconPicker })));
 import { AgentIcon } from "@/components/AgentIcon";
 import { AgentStore } from "@/components/settings/AgentStore";
 import type { InstalledAgent } from "@/types";
@@ -450,14 +450,16 @@ function AgentForm({
             <label className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
               Icon
             </label>
-            <IconPicker
-              value={form.icon}
-              iconType={form.iconType}
-              onChange={(icon, type) => {
-                setForm((prev) => ({ ...prev, icon, iconType: type }));
-                setErrors((prev) => ({ ...prev, general: undefined }));
-              }}
-            />
+            <Suspense fallback={null}>
+              <IconPicker
+                value={form.icon}
+                iconType={form.iconType}
+                onChange={(icon, type) => {
+                  setForm((prev) => ({ ...prev, icon, iconType: type }));
+                  setErrors((prev) => ({ ...prev, general: undefined }));
+                }}
+              />
+            </Suspense>
           </div>
         </div>
       </ScrollArea>

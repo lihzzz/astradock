@@ -1,4 +1,4 @@
-import { memo, useState, useCallback, useRef, useEffect, useMemo } from "react";
+import { lazy, memo, Suspense, useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { Plus, Settings, ChevronLeft, ChevronRight, Trash2, Pencil } from "lucide-react";
 import {
   Tooltip,
@@ -16,10 +16,11 @@ import {
   PopoverContent,
   PopoverAnchor,
 } from "@/components/ui/popover";
-import { resolveLucideIcon } from "@/lib/icon-utils";
+import { useLucideIcon } from "@/lib/icon-utils";
 import { Dialog, DialogTrigger } from "@/components/ui/dialog";
-import { CreateSpaceDialog, type SpaceDetails } from "./spaces/CreateSpaceDialog";
-import { SpaceCustomizer } from "./SpaceCustomizer";
+import type { SpaceDetails } from "./spaces/CreateSpaceDialog";
+const CreateSpaceDialog = lazy(() => import("./spaces/CreateSpaceDialog").then((m) => ({ default: m.CreateSpaceDialog })));
+const SpaceCustomizer = lazy(() => import("./SpaceCustomizer").then((m) => ({ default: m.SpaceCustomizer })));
 import type { Space } from "@/types";
 import { useI18n } from "@/lib/i18n";
 
@@ -35,10 +36,10 @@ interface SpaceBarProps {
 }
 
 export function SpaceIcon({ space, size = 18 }: { space: Space; size?: number }) {
+  const Icon = useLucideIcon(space.iconType === "emoji" ? null : space.icon);
   if (space.iconType === "emoji") {
     return <span style={{ fontSize: size - 2 }}>{space.icon}</span>;
   }
-  const Icon = resolveLucideIcon(space.icon);
   if (!Icon) return <span style={{ fontSize: size - 2 }}>?</span>;
   return <Icon style={{ width: size, height: size }} />;
 }
@@ -274,7 +275,11 @@ export const SpaceBar = memo(function SpaceBar({
           </TooltipTrigger>
           <TooltipContent side="top" className="text-xs">{t("newSpace")}</TooltipContent>
         </Tooltip>
-        {creating && <CreateSpaceDialog onCreate={onCreateSpace} onClose={() => setCreating(false)} />}
+        {creating && (
+          <Suspense fallback={null}>
+            <CreateSpaceDialog onCreate={onCreateSpace} onClose={() => setCreating(false)} />
+          </Suspense>
+        )}
       </Dialog>
 
       {/* ── Edit popover (for existing spaces) ── */}
@@ -293,20 +298,22 @@ export const SpaceBar = memo(function SpaceBar({
           onOpenAutoFocus={(e) => e.preventDefault()}
         >
           {editingSpace && (
-            <SpaceCustomizer
-              icon={editingSpace.icon}
-              iconType={editingSpace.iconType}
-              color={editingSpace.color}
-              onUpdateIcon={(ic, it) => onUpdateSpace(editingSpace.id, { icon: ic, iconType: it })}
-              onUpdateColor={(c) => onUpdateSpace(editingSpace.id, { color: c })}
-              editMode={{
-                name: editName,
-                onUpdateName: setEditName,
-                onDelete: editingSpace.id !== "default"
-                  ? () => { setDeleteSpace(editingSpace); setEditingSpaceId(null); }
-                  : undefined,
-              }}
-            />
+            <Suspense fallback={null}>
+              <SpaceCustomizer
+                icon={editingSpace.icon}
+                iconType={editingSpace.iconType}
+                color={editingSpace.color}
+                onUpdateIcon={(ic, it) => onUpdateSpace(editingSpace.id, { icon: ic, iconType: it })}
+                onUpdateColor={(c) => onUpdateSpace(editingSpace.id, { color: c })}
+                editMode={{
+                  name: editName,
+                  onUpdateName: setEditName,
+                  onDelete: editingSpace.id !== "default"
+                    ? () => { setDeleteSpace(editingSpace); setEditingSpaceId(null); }
+                    : undefined,
+                }}
+              />
+            </Suspense>
           )}
         </PopoverContent>
       </Popover>

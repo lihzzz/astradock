@@ -12,6 +12,7 @@ import { isMethodNotFoundError } from "@shared/lib/codex-goal";
 import {
   analyzeFingerprintSamples,
   assessFingerprint,
+  loadFingerprintBank,
   parseFingerprintNumbers,
 } from "@shared/lib/codex-fingerprint";
 import type {
@@ -305,6 +306,7 @@ async function runFingerprintProbe(request: CodexFingerprintProbeRequest): Promi
     const firstRound = await runRound(PROBE_COUNT);
     const timedOut = firstRound.filter((state) => state.timedOut).length;
     if (timedOut && rpc.isAlive) await runRound(timedOut, true); // replace slow/missing answers once
+    await loadFingerprintBank();
     const samples = states.map((state, index) => sampleFromState(index, state));
     const analysis = analyzeFingerprintSamples(samples);
     return {

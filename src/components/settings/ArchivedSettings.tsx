@@ -4,7 +4,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { SettingsHeader, SettingsSection } from "@/components/settings/shared";
 import { SessionItem } from "@/components/sidebar/SessionItem";
 import { SessionSelection } from "@/components/sidebar/SessionSelection";
-import { resolveLucideIcon } from "@/lib/icon-utils";
+import { useLucideIcon } from "@/lib/icon-utils";
 import type { ChatSession, InstalledAgent, Project } from "@/types";
 import { useI18n } from "@/lib/i18n";
 
@@ -155,12 +155,12 @@ export const ArchivedSettings = memo(function ArchivedSettings({
 });
 
 function ProjectGlyph({ project }: { project?: Project }) {
+  const Icon = useLucideIcon(project?.icon && project.iconType === "lucide" ? project.icon : null);
   if (project?.icon && project.iconType === "emoji") {
     return <span className="h-3.5 w-3.5 shrink-0 text-center text-xs leading-3.5">{project.icon}</span>;
   }
-  if (project?.icon && project.iconType === "lucide") {
-    const Icon = resolveLucideIcon(project.icon);
-    if (Icon) return <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />;
+  if (Icon) {
+    return <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />;
   }
   return <FolderOpen className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />;
 }

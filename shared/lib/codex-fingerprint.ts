@@ -1,4 +1,6 @@
-import bankData from "./fingerprint/modeltrace-bank.json";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
 import type {
   CodexFingerprintAnalysis,
   CodexFingerprintCandidate,
@@ -42,7 +44,46 @@ interface ModelTraceBank {
   method?: { name?: string };
 }
 
-const bank = bankData as unknown as ModelTraceBank;
+let cachedBank: ModelTraceBank | null = null;
+let bankLoadPromise: Promise<ModelTraceBank> | null = null;
+
+function resolveBankFilePath(): string {
+  const candidates = [
+    path.join(__dirname, "modeltrace-bank.json"),
+    path.join(__dirname, "fingerprint", "modeltrace-bank.json"),
+    path.resolve(__dirname, "../../shared/lib/fingerprint/modeltrace-bank.json"),
+    path.resolve(process.cwd(), "shared/lib/fingerprint/modeltrace-bank.json"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error(`ModelTrace fingerprint bank not found (checked: ${candidates.join(", ")})`);
+}
+
+/** Asynchronously pre-load and cache the ModelTrace fingerprint bank on first probe use. */
+export async function loadFingerprintBank(): Promise<void> {
+  if (cachedBank) return;
+  if (!bankLoadPromise) {
+    bankLoadPromise = (async () => {
+      const filePath = resolveBankFilePath();
+      const raw = await fsp.readFile(filePath, "utf8");
+      cachedBank = JSON.parse(raw) as ModelTraceBank;
+      return cachedBank;
+    })().catch((error) => {
+      bankLoadPromise = null;
+      throw error;
+    });
+  }
+  await bankLoadPromise;
+}
+
+function getBank(): ModelTraceBank {
+  if (!cachedBank) {
+    const filePath = resolveBankFilePath();
+    cachedBank = JSON.parse(fs.readFileSync(filePath, "utf8")) as ModelTraceBank;
+  }
+  return cachedBank;
+}
 
 export function parseFingerprintNumbers(text: string): number[] {
   const runs: number[][] = [];
@@ -129,7 +170,7 @@ function orderedBlockFeature(numbers: number[]): number[] {
 }
 
 function robustScoreCounts(counts: number[]): number[] {
-  const artifact = bank.robust.hellinger;
+  const artifact = getBank().robust.hellinger;
   const feature = hellingerFeature(counts)
     .map((value, index) => (value - artifact.feature_mean[index]) / artifact.feature_scale[index]);
   const projected = normalized(subtractBasis(feature, artifact.nuisance_basis));
@@ -137,7 +178,7 @@ function robustScoreCounts(counts: number[]): number[] {
 }
 
 function orderedBlockScores(numbers: number[]): number[] {
-  const artifact = bank.robust.ordered_blocks;
+  const artifact = getBank().robust.ordered_blocks;
   if (!artifact) return [];
   const feature = orderedBlockFeature(numbers)
     .map((value, index) => (value - artifact.feature_mean[index]) / artifact.feature_scale[index]);
@@ -155,7 +196,7 @@ function orderedBlockScores(numbers: number[]): number[] {
 
 function robustScoreNumbers(numbers: number[]): number[] {
   const marginal = robustScoreCounts(countNumbers(numbers));
-  const artifact = bank.robust.ordered_blocks;
+  const artifact = getBank().robust.ordered_blocks;
   const weight = artifact?.weight ?? 0;
   if (!artifact || weight === 0) return marginal;
   const ordered = orderedBlockScores(numbers);
@@ -212,6 +253,7 @@ export function analyzeFingerprintSamples(samples: CodexFingerprintSample[]): Co
 
   if (valid.length === 0) return null;
 
+  const bank = getBank();
   const combined = bank.models.map((_, modelIndex) =>
     mean(valid.map((item) => item.scores[modelIndex])),
   );

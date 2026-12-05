@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { analyzeFingerprintSamples, assessFingerprint, parseFingerprintNumbers } from "@shared/lib/codex-fingerprint";
+import { analyzeFingerprintSamples, assessFingerprint, loadFingerprintBank, parseFingerprintNumbers } from "@shared/lib/codex-fingerprint";
 import type {
   CodexFingerprintAnalysis,
   CodexFingerprintCandidate,
@@ -208,5 +208,12 @@ describe("codex fingerprint verdicts", () => {
     ]);
     expect(assessFingerprint("gpt-6-astra", analysis)).toMatchObject({ verdict: "MISMATCH", direction: "lateral" });
     expect(assessFingerprint("gpt-6-astra", mismatchAnalysis()).direction).toBe("downgrade");
+  });
+
+  it("loads the fingerprint bank asynchronously without changing analysis output", async () => {
+    await Promise.all([loadFingerprintBank(), loadFingerprintBank()]);
+    const analysis = analyzeFingerprintSamples([sampleAt(0)]);
+    expect(analysis?.usedOutputs).toBe(1);
+    expect(analysis?.results.length).toBeGreaterThan(0);
   });
 });

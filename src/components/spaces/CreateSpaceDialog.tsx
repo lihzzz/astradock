@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { SpaceCustomizer } from "@/components/SpaceCustomizer";
 import { SPACE_COLOR_PRESETS } from "@/hooks/useSpaceManager";
-import { resolveLucideIcon } from "@/lib/icon-utils";
+import { useLucideIcon } from "@/lib/icon-utils";
 import { reportError } from "@/lib/analytics/analytics";
 import { useI18n } from "@/lib/i18n";
 import type { Space } from "@/types";
@@ -28,7 +28,7 @@ export function CreateSpaceDialog({ onCreate, onClose }: CreateSpaceDialogProps)
   const [failed, setFailed] = useState(false);
   const submitting = useRef(false);
   const nameRef = useRef<HTMLInputElement>(null);
-  const Icon = details.iconType === "lucide" ? resolveLucideIcon(details.icon) : null;
+  const Icon = useLucideIcon(details.iconType === "lucide" ? details.icon : null);
   const name = details.name.trim();
   const tint = `oklch(0.65 ${details.color.chroma} ${details.color.hue})`;
   const gradient = details.color.gradientHue === undefined ? tint : `oklch(0.65 ${details.color.chroma} ${details.color.gradientHue})`;

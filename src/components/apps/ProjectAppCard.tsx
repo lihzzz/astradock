@@ -2,7 +2,7 @@ import { memo } from "react";
 import { Ellipsis, Globe, LoaderCircle, Play, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { resolveLucideIcon } from "@/lib/icon-utils";
+import { useLucideIcon } from "@/lib/icon-utils";
 import { useI18n } from "@/lib/i18n";
 import type { OperationError } from "@shared/types/productivity";
 import type { AppRun, ProjectApp } from "@shared/types/project-apps";
@@ -11,7 +11,7 @@ export type AppCardAction = "open" | "details" | "edit" | "favorite" | "remove" 
 interface Props { app: ProjectApp; workspaceError: OperationError | null; run: AppRun | undefined; activeRunCount: number; projectName: string; spaceName: string; busy: boolean; onAction: (app: ProjectApp, action: AppCardAction) => void }
 export const ProjectAppCard = memo(function ProjectAppCard({ app, workspaceError, run, activeRunCount, projectName, spaceName, busy, onAction }: Props) {
   const { t, language } = useI18n();
-  const Icon = app.iconType === "lucide" ? resolveLucideIcon(app.icon) : null;
+  const Icon = useLucideIcon(app.iconType === "lucide" ? app.icon : null);
   const active = !!run && isActiveRun(run);
   const otherRuns = activeRunCount - Number(active);
   const failed = run?.phase === "failed" || !!workspaceError;

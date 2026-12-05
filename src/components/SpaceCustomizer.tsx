@@ -5,7 +5,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Shapes, Trash2 } from "lucide-react";
-import { icons } from "lucide-react";
+import { loadLucideIconCatalog, POPULAR_LUCIDE_ICON_NAMES, useLucideIconCatalog } from "@/lib/icon-utils";
 import { useResolvedTheme } from "@/hooks/useTheme";
 import { SPACE_COLOR_PRESETS } from "@/hooks/useSpaceManager";
 import type { SpaceColor } from "@/types";
@@ -41,16 +41,6 @@ export const CURATED_EMOJIS = [
   // Symbols & misc
   "🌀", "📚", "🧬", "🔒", "🏴‍☠️", "🚩", "🏁", "🎌",
   "💧", "🪐", "🛸", "🧊", "🫧", "🪩", "🎀", "🪬",
-];
-
-// ── Popular lucide icons ──
-
-const POPULAR_ICONS = [
-  "Layers", "Rocket", "Code", "Terminal", "Globe", "Heart", "Star", "Zap",
-  "Shield", "Target", "Compass", "Flame", "Gem", "Crown", "Coffee", "Music",
-  "Camera", "Book", "Briefcase", "Cpu", "Database", "Feather", "Gift", "Home",
-  "Key", "Lamp", "Map", "Palette", "PenTool", "Puzzle", "Scissors", "Settings",
-  "Sparkles", "Sun", "Umbrella", "Wand", "Wrench", "Box", "Cloud", "Flag",
 ];
 
 // ── Color helpers ──
@@ -90,17 +80,20 @@ export function SpaceCustomizer({
   const { t } = useI18n();
   const [showIcons, setShowIcons] = useState(iconType === "lucide");
   const [iconSearch, setIconSearch] = useState("");
+  const [iconSearchFocused, setIconSearchFocused] = useState(false);
   const resolvedTheme = useResolvedTheme();
   const isDark = resolvedTheme === "dark";
+  const { catalog } = useLucideIconCatalog(showIcons && (iconSearchFocused || iconSearch.trim().length > 0));
 
   const useGradient = color.gradientHue !== undefined;
 
   const filteredIcons = useMemo(() => {
-    const allNames = Object.keys(icons);
-    if (!iconSearch) return POPULAR_ICONS.filter((n) => allNames.includes(n));
+    if (!iconSearch) {
+      return POPULAR_LUCIDE_ICON_NAMES.filter((n) => Object.prototype.hasOwnProperty.call(catalog, n));
+    }
     const q = iconSearch.toLowerCase();
-    return allNames.filter((n) => n.toLowerCase().includes(q)).slice(0, 80);
-  }, [iconSearch]);
+    return Object.keys(catalog).filter((n) => n.toLowerCase().includes(q)).slice(0, 80);
+  }, [catalog, iconSearch]);
 
   const handleSelectColor = useCallback(
     (preset: SpaceColor) => {
@@ -159,13 +152,17 @@ export function SpaceCustomizer({
             <Input
               placeholder={t("Search icons...")}
               value={iconSearch}
+              onFocus={() => {
+                setIconSearchFocused(true);
+                void loadLucideIconCatalog().catch(() => undefined);
+              }}
               onChange={(e) => setIconSearch(e.target.value)}
               className="h-7 text-xs"
             />
             <ScrollArea className="h-[160px]">
               <div className="grid grid-cols-8 gap-0.5 p-0.5">
                 {filteredIcons.map((iconName) => {
-                  const LucideIcon = icons[iconName as keyof typeof icons];
+                  const LucideIcon = Object.prototype.hasOwnProperty.call(catalog, iconName) ? catalog[iconName] : undefined;
                   if (!LucideIcon) return null;
                   const isSelected =
                     iconType === "lucide" &&

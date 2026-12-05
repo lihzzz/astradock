@@ -1,4 +1,4 @@
-import { HandoffPreviewDialog, type HandoffPreview } from "./HandoffPreviewDialog";
+import type { HandoffPreview } from "./HandoffPreviewDialog";
 import React, { lazy, Suspense, useCallback, useMemo, useRef, useEffect, useLayoutEffect, useState } from "react";
 import { LayoutGroup, motion } from "motion/react";
 import { PanelLeft } from "lucide-react";
@@ -9,7 +9,12 @@ import { useQuickCapture } from "@/hooks/app-layout/useQuickCapture";
 import { useAppLaunchActions } from "@/hooks/app-layout/useAppLaunchActions";
 import { useTaskLaunchActions } from "@/hooks/app-layout/useTaskLaunchActions";
 import { ProjectAppAgentPermissions } from "./apps/ProjectAppAgentPermissions";
-import { QuickCapturePanel } from "./QuickCapturePanel";
+const HandoffPreviewDialog = lazy(() =>
+  import("./HandoffPreviewDialog").then((m) => ({ default: m.HandoffPreviewDialog })),
+);
+const QuickCapturePanel = lazy(() =>
+  import("./QuickCapturePanel").then((m) => ({ default: m.QuickCapturePanel })),
+);
 import type { HistoryLocation } from "@shared/types/productivity";
 import type { WorkspaceBinding, ProjectAppSessionOrigin } from "@shared/types/workspace";
 import { useUsageActivity } from "@/hooks/useUsageActivity";
@@ -31,7 +36,9 @@ import {
 import type { ClaudeEffort, EngineId, HandoffPurpose, InstalledAgent } from "@/types";
 import { AppSidebar } from "./AppSidebar";
 import { ChatHeader } from "./ChatHeader";
-import { ChatSearchBar } from "./ChatSearchBar";
+const ChatSearchBar = lazy(() =>
+  import("./ChatSearchBar").then((m) => ({ default: m.ChatSearchBar })),
+);
 import { ChatView } from "./ChatView";
 import { BottomComposer } from "./BottomComposer";
 import { ToolPicker } from "./ToolPicker";
@@ -42,13 +49,19 @@ const WelcomeWizard = lazy(() =>
   import("./welcome/WelcomeWizard").then((m) => ({ default: m.WelcomeWizard })),
 );
 import { PanelDockPreview } from "./PanelDockPreview";
-import { FilePreviewOverlay } from "./FilePreviewOverlay";
+const FilePreviewOverlay = lazy(() =>
+  import("./FilePreviewOverlay").then((m) => ({ default: m.FilePreviewOverlay })),
+);
 const SettingsView = lazy(() =>
   import("./SettingsView").then((m) => ({ default: m.SettingsView })),
 );
 const ProjectAppsView = lazy(() => import("./apps/ProjectAppsView").then((m) => ({ default: m.ProjectAppsView })));
-import { CodexAuthDialog } from "./CodexAuthDialog";
-import { ACPAuthDialog } from "./ACPAuthDialog";
+const CodexAuthDialog = lazy(() =>
+  import("./CodexAuthDialog").then((m) => ({ default: m.CodexAuthDialog })),
+);
+const ACPAuthDialog = lazy(() =>
+  import("./ACPAuthDialog").then((m) => ({ default: m.ACPAuthDialog })),
+);
 import { isMac, isWindows } from "@/lib/utils";
 import { SplitHandle } from "./split/SplitHandle";
 import { SplitDropZone } from "./split/SplitDropZone";
@@ -171,6 +184,10 @@ export function AppLayout() {
     handlePreviewFile,
     handleClosePreview,
   } = layoutUI;
+  const [filePreviewMounted, setFilePreviewMounted] = useState(false);
+  useEffect(() => {
+    if (previewFile?.path) setFilePreviewMounted(true);
+  }, [previewFile?.path]);
 
   useUsageActivity(welcomeCompleted && !showSettings && !showApps);
   const [addAppRequest, setAddAppRequest] = useState<{ projectId: string; requestId: string } | null>(null);
@@ -1705,11 +1722,13 @@ export function AppLayout() {
                 />
               </div>
               {chatSearchOpen && (
-                <ChatSearchBar
-                  messages={manager.messages}
-                  onNavigate={setScrollToMessageId}
-                  onClose={() => setChatSearchOpen(false)}
-                />
+                <Suspense fallback={null}>
+                  <ChatSearchBar
+                    messages={manager.messages}
+                    onNavigate={setScrollToMessageId}
+                    onClose={() => setChatSearchOpen(false)}
+                  />
+                </Suspense>
               )}
               <ChatView
                 cwd={manager.sessionInfo?.cwd ?? activeProjectPath}
@@ -1991,32 +2010,48 @@ export function AppLayout() {
         )}
         </div>{/* end showSettings wrapper */}
       </div>
-      {quickCapture.request && <QuickCapturePanel key={quickCapture.request.requestId} request={quickCapture.request}
-        projects={projectManager.projects} agents={agents} onContinue={quickCapture.resume} onDismiss={quickCapture.dismiss}
-        onCreateProject={handleCreateProject} onOpenSettings={() => setShowSettings("engines")} />}
+      {quickCapture.request && (
+        <Suspense fallback={null}>
+          <QuickCapturePanel key={quickCapture.request.requestId} request={quickCapture.request}
+            projects={projectManager.projects} agents={agents} onContinue={quickCapture.resume} onDismiss={quickCapture.dismiss}
+            onCreateProject={handleCreateProject} onOpenSettings={() => setShowSettings("engines")} />
+        </Suspense>
+      )}
       {showCodexAuthDialog && (
-        <CodexAuthDialog
-          sessionId={manager.activeSessionId!}
-          onComplete={() => manager.clearCodexAuthRequired()}
-          onCancel={() => manager.clearCodexAuthRequired()}
-        />
+        <Suspense fallback={null}>
+          <CodexAuthDialog
+            sessionId={manager.activeSessionId!}
+            onComplete={() => manager.clearCodexAuthRequired()}
+            onCancel={() => manager.clearCodexAuthRequired()}
+          />
+        </Suspense>
       )}
       {showAcpAuthDialog && (
-        <ACPAuthDialog
-          sessionId={manager.acpAuthSessionId!}
-          agentId={manager.acpAuthAgentId}
-          agentName={acpAuthAgentName}
-          authMethods={manager.acpAuthMethods}
-          onComplete={(result) => manager.completeAcpAuth(result)}
-          onCancel={manager.cancelAcpAuth}
-        />
+        <Suspense fallback={null}>
+          <ACPAuthDialog
+            sessionId={manager.acpAuthSessionId!}
+            agentId={manager.acpAuthAgentId}
+            agentName={acpAuthAgentName}
+            authMethods={manager.acpAuthMethods}
+            onComplete={(result) => manager.completeAcpAuth(result)}
+            onCancel={manager.cancelAcpAuth}
+          />
+        </Suspense>
       )}
-      <HandoffPreviewDialog preview={handoffPreview} onDecision={decideHandoff} />
-      <FilePreviewOverlay
-        filePath={previewFile?.path ?? null}
-        sourceRect={previewFile?.sourceRect ?? null}
-        onClose={handleClosePreview}
-      />
+      {handoffPreview && (
+        <Suspense fallback={null}>
+          <HandoffPreviewDialog preview={handoffPreview} onDecision={decideHandoff} />
+        </Suspense>
+      )}
+      {filePreviewMounted && (
+        <Suspense fallback={null}>
+          <FilePreviewOverlay
+            filePath={previewFile?.path ?? null}
+            sourceRect={previewFile?.sourceRect ?? null}
+            onClose={handleClosePreview}
+          />
+        </Suspense>
+      )}
       {/* Welcome wizard — full-screen overlay on first run */}
       {!welcomeCompleted && (
         <Suspense fallback={null}>
